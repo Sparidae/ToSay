@@ -81,8 +81,8 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: TypeScript typecheck
-        run: npm run typecheck
+      - name: TypeScript typecheck & frontend build
+        run: npm run build
 
       - name: Rust clippy & unit tests
         working-directory: src-tauri
