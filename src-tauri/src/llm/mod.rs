@@ -378,63 +378,668 @@ impl SseStreamParser {
     }
 }
 
-// Compare in spoken order so moving a prohibition to another service is detectable.
-fn instruction_parts(mut text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    while let Some(first) = text.chars().next() {
-        let number = first.is_ascii_digit()
-            || (first == '-' && text.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
-        if first.is_ascii_alphabetic() || number {
-            let len = text[1..]
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
-                .map_or(text.len(), |end| end + 1);
-            let mut part = text[..len].trim_end_matches('.').to_ascii_lowercase();
-            text = text[len..].trim_start();
-            if number {
-                if let Some(unit) = ["毫秒", "秒", "分钟", "小时", "%"]
-                    .into_iter()
-                    .find(|unit| text.starts_with(unit))
-                {
-                    part.push_str(unit);
-                    text = &text[unit.len()..];
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PolishTokenKind {
+    Negation,
+    Number { value: String, unit: String },
+    Ident { raw: String, norm: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolishToken {
+    kind: PolishTokenKind,
+    optional: bool,
+}
+
+fn strip_filler_pauses(mut text: &str) -> &str {
+    const PAUSE_CHARS: &[char] = &[' ', '\t', '，', ',', '、', '…', '。', '：', ':'];
+    const FILLERS: &[&str] = &["呃", "嗯", "啊", "哦", "那个", "这个"];
+    loop {
+        let before = text;
+        text = text.trim_start_matches(PAUSE_CHARS);
+        for filler in FILLERS {
+            if let Some(rest) = text.strip_prefix(filler) {
+                text = rest;
+                break;
+            }
+        }
+        if text == before {
+            return text;
+        }
+    }
+}
+
+fn chinese_digit_val(ch: char) -> Option<u64> {
+    match ch {
+        '零' | '〇' => Some(0),
+        '一' => Some(1),
+        '二' | '两' => Some(2),
+        '三' => Some(3),
+        '四' => Some(4),
+        '五' => Some(5),
+        '六' => Some(6),
+        '七' => Some(7),
+        '八' => Some(8),
+        '九' => Some(9),
+        _ => None,
+    }
+}
+
+/// Parses spoken Chinese integers `0..=999` (e.g. `一`, `二`, `十五`, `三十`, `一百五十`)
+/// returning `(value, consumed_byte_len)`.
+fn parse_chinese_small_int(input: &str) -> Option<(u64, usize)> {
+    let mut rest = input;
+    let mut total: u64 = 0;
+    let mut consumed: usize = 0;
+    let mut parsed_any = false;
+
+    // Optional hundreds digit (`一百`..`九百`)
+    if let Some(ch) = rest.chars().next() {
+        if let Some(d) = chinese_digit_val(ch) {
+            let after_d = &rest[ch.len_utf8()..];
+            if let Some(after_bai) = after_d.strip_prefix('百') {
+                total += d * 100;
+                consumed += ch.len_utf8() + '百'.len_utf8();
+                rest = after_bai;
+                parsed_any = true;
+                if let Some(after_zero) = rest.strip_prefix('零') {
+                    consumed += '零'.len_utf8();
+                    rest = after_zero;
                 }
             }
-            // Only the item immediately before an explicit self-correction can be dropped.
-            let pause = [' ', '，', ',', '…', '。', '呃'];
-            let tail = text.trim_start_matches(pause);
-            if let Some(rest) = ["不对", "说错了", "改口"]
-                .into_iter()
-                .find_map(|marker| tail.strip_prefix(marker))
+        }
+    }
+
+    // Optional tens (`十`, `二十`..`九十`)
+    if let Some(after_shi) = rest.strip_prefix('十') {
+        total += 10;
+        consumed += '十'.len_utf8();
+        rest = after_shi;
+        parsed_any = true;
+    } else if let Some(ch) = rest.chars().next() {
+        if let Some(d) = chinese_digit_val(ch) {
+            let after_d = &rest[ch.len_utf8()..];
+            if let Some(after_shi) = after_d.strip_prefix('十') {
+                total += d * 10;
+                consumed += ch.len_utf8() + '十'.len_utf8();
+                rest = after_shi;
+                parsed_any = true;
+            }
+        }
+    }
+
+    // Optional ones digit (`零`..`九`)
+    if let Some(ch) = rest.chars().next() {
+        if let Some(d) = chinese_digit_val(ch) {
+            total += d;
+            consumed += ch.len_utf8();
+            parsed_any = true;
+        }
+    }
+
+    if parsed_any {
+        Some((total, consumed))
+    } else {
+        None
+    }
+}
+
+/// Canonicalizes equivalent Chinese & ASCII measurement units so `150 毫秒` == `150ms` and `30 秒` == `30s`.
+fn strip_canonical_unit(text: &str, attached_directly: bool) -> Option<(&'static str, usize)> {
+    let trimmed = text.trim_start_matches([' ', '\t']);
+    let leading_ws = text.len() - trimmed.len();
+    for (pat, canonical) in [
+        ("毫秒", "ms"),
+        ("秒钟", "s"),
+        ("秒", "s"),
+        ("分钟", "min"),
+        ("小时", "h"),
+        ("%", "%"),
+        ("％", "%"),
+    ] {
+        if trimmed.starts_with(pat) {
+            return Some((canonical, leading_ws + pat.len()));
+        }
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    for (pat, canonical, needs_attached_or_boundary) in [
+        ("msec", "ms", false),
+        ("mins", "min", false),
+        ("min", "min", false),
+        ("hrs", "h", false),
+        ("hr", "h", false),
+        ("sec", "s", false),
+        ("ms", "ms", false),
+        ("s", "s", true),
+        ("h", "h", true),
+    ] {
+        if lower.starts_with(pat) {
+            let after = &trimmed[pat.len()..];
+            let boundary_ok = after
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if boundary_ok && (!needs_attached_or_boundary || attached_directly || leading_ws == 0)
             {
-                let rest = rest
-                    .trim_start_matches(pause)
-                    .trim_start_matches(['是', '用', '改', '成', '为', ' ']);
-                if (number && rest.starts_with(|c: char| c.is_ascii_digit()))
-                    || (!number && rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+                return Some((canonical, leading_ws + pat.len()));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_ident_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_chinese_classifier_or_clause_word(ch: char) -> bool {
+    matches!(
+        ch,
+        '个' | '下' | '次' | '遍' | '点' | '些' | '样' | '起' | '直' | '定' | '般' | '共'
+            | '半' | '堆' | '批' | '套' | '种' | '类' | '条' | '行' | '句' | '段' | '页'
+            | '份' | '张' | '台' | '把' | '只' | '本' | '名' | '位' | '天' | '年' | '月'
+            | '周' | '会' | '边' | '面' | '头' | '路' | '步' | '手' | '口' | '眼' | '声'
+            | '秒' | '分' | '时' | '万' | '亿' | '块' | '回'
+    )
+}
+
+fn is_non_negation_bie(prev_char: Option<char>, next_char: Option<char>) -> bool {
+    const PREV_COMPOUND: &[char] = &[
+        '特', '区', '识', '分', '级', '类', '性', '告', '个', '鉴', '判', '辨', '甄', '离',
+        '道', '辞', '诀', '送', '派', '组', '国', '差', '永', '暂', '惜', '临', '天', '云',
+        '无', '有', '何', '之', '相', '生', '死', '久', '初',
+    ];
+    const NEXT_COMPOUND: &[char] = &[
+        '人', '致', '墅', '克', '样', '处', '名', '称', '号', '字', '扭', '针', '具', '开',
+        '出', '有', '的', '院', '馆', '业', '离', '愁', '绪', '情',
+    ];
+    prev_char.is_some_and(|c| PREV_COMPOUND.contains(&c))
+        || next_char.is_some_and(|c| NEXT_COMPOUND.contains(&c))
+}
+
+fn is_non_negation_bude(prev_char: Option<char>, next_char: Option<char>) -> bool {
+    const PREV_COMPOUND: &[char] = &[
+        '舍', '了', '恨', '巴', '怪', '怨', '顾', '容', '免', '算', '急', '使', '值', '记',
+        '认', '懂', '觉', '晓', '省', '难',
+    ];
+    next_char == Some('不') || prev_char.is_some_and(|c| PREV_COMPOUND.contains(&c))
+}
+
+fn has_following_self_repair(tail: &str, expect_number: bool, allow_soft_clarify: bool) -> bool {
+    let cleaned = strip_filler_pauses(tail);
+    const HARD_MARKERS: &[&str] = &[
+        "不对", "说错了", "改口", "不是说", "不是", "算了", "应该是", "换成", "改成", "改为",
+    ];
+    const SOFT_MARKERS: &[&str] = &["也就是", "其实是", "就是"];
+
+    let rest = HARD_MARKERS
+        .iter()
+        .find_map(|m| cleaned.strip_prefix(m))
+        .or_else(|| {
+            if allow_soft_clarify {
+                SOFT_MARKERS.iter().find_map(|m| cleaned.strip_prefix(m))
+            } else {
+                None
+            }
+        });
+
+    let Some(mut rest) = rest else {
+        return false;
+    };
+    rest = strip_filler_pauses(rest);
+    rest = rest.trim_start_matches(['是', '用', '改', '成', '为', '把', '换', ' ']);
+    rest = strip_filler_pauses(rest);
+
+    if expect_number {
+        rest.starts_with(|c: char| c.is_ascii_digit())
+            || parse_chinese_small_int(rest).is_some()
+    } else {
+        rest.starts_with(|c: char| c.is_ascii_alphabetic())
+    }
+}
+
+fn extract_polish_tokens(source: &str) -> Vec<PolishToken> {
+    let mut tokens: Vec<PolishToken> = Vec::new();
+    let mut pos: usize = 0;
+    let mut last_non_pause_pos: Option<usize> = None;
+
+    while pos < source.len() {
+        let text = &source[pos..];
+        let Some(first) = text.chars().next() else {
+            break;
+        };
+        let prev_char = source[..pos].chars().next_back();
+
+        // A leading `-` is a negative sign ONLY when NOT immediately preceded by an ASCII alphanumeric
+        // character (so `GPT-4` / `UTF-8` stay identifiers rather than negative numbers `-4` / `-8`).
+        let is_signed_number = first == '-'
+            && text.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+            && !prev_char.is_some_and(|c| c.is_ascii_alphanumeric());
+        let is_number = first.is_ascii_digit() || is_signed_number;
+
+        if first.is_ascii_alphabetic() {
+            // Scan identifier including internal `_`, `.`, and `-` when followed by alphanumeric (e.g. `GPT-4`, `UTF-8`, `v0.2.1`).
+            let bytes = text.as_bytes();
+            let mut end = 1usize;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_alphanumeric()
+                    || b == b'_'
+                    || b == b'.'
+                    || (b == b'-'
+                        && bytes
+                            .get(end + 1)
+                            .is_some_and(|nb| nb.is_ascii_alphanumeric()))
                 {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let raw_word = text[..end].trim_end_matches('.');
+            let mut raw = raw_word.to_string();
+            pos += raw_word.len();
+
+            // Attach spoken Chinese digit immediately following a short ASCII prefix (`S 一` -> `S1`, `S 二` -> `S2`, `V 三` -> `V3`),
+            // unless followed by a Chinese classifier/clause word (`PR 一下`, `API 一个`, `Rust 一样`).
+            if raw.len() <= 4 && raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let after = &source[pos..];
+                let after_ws = after.trim_start_matches([' ', '\t']);
+                let ws_len = after.len() - after_ws.len();
+                if ws_len <= 1 {
+                    if let Some((num, cjk_len)) = parse_chinese_small_int(after_ws) {
+                        let next_after_num = after_ws[cjk_len..].chars().next();
+                        if !next_after_num.is_some_and(is_chinese_classifier_or_clause_word) {
+                            raw.push_str(&num.to_string());
+                            pos += ws_len + cjk_len;
+                        }
+                    }
+                }
+            }
+
+            let norm = normalize_ident_key(&raw);
+            let optional = has_following_self_repair(&source[pos..], false, raw.len() <= 2);
+            let kind = PolishTokenKind::Ident { raw, norm };
+            if !optional
+                && tokens
+                    .iter()
+                    .rev()
+                    .find(|t| !t.optional)
+                    .is_some_and(|t| t.kind == kind)
+            {
+                last_non_pause_pos = Some(pos);
+                continue;
+            }
+            tokens.push(PolishToken { kind, optional });
+            last_non_pause_pos = Some(pos);
+            continue;
+        }
+
+        if is_number {
+            let mut end = 1usize;
+            let bytes = text.as_bytes();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit() || bytes[end] == b'.')
+            {
+                end += 1;
+            }
+            let val = text[..end].trim_end_matches('.').to_string();
+            pos += val.len();
+
+            let mut unit = String::new();
+            if let Some((canon_unit, consumed)) = strip_canonical_unit(&source[pos..], true) {
+                unit = canon_unit.to_string();
+                pos += consumed;
+            }
+
+            let optional = has_following_self_repair(&source[pos..], true, false);
+            let kind = PolishTokenKind::Number { value: val, unit };
+            if !optional
+                && tokens
+                    .last()
+                    .is_some_and(|t| !t.optional && t.kind == kind)
+            {
+                last_non_pause_pos = Some(pos);
+                continue;
+            }
+            tokens.push(PolishToken { kind, optional });
+            last_non_pause_pos = Some(pos);
+            continue;
+        }
+
+        // Spoken Chinese number immediately before a measurement unit (`十五秒` -> `15s`, `三十毫秒` -> `30ms`).
+        if let Some((num, cjk_len)) = parse_chinese_small_int(text) {
+            let after_num = &text[cjk_len..];
+            if let Some((canon_unit, unit_len)) = strip_canonical_unit(after_num, false) {
+                pos += cjk_len + unit_len;
+                let optional = has_following_self_repair(&source[pos..], true, false);
+                let kind = PolishTokenKind::Number {
+                    value: num.to_string(),
+                    unit: canon_unit.to_string(),
+                };
+                if !optional
+                    && tokens
+                        .last()
+                        .is_some_and(|t| !t.optional && t.kind == kind)
+                {
+                    last_non_pause_pos = Some(pos);
+                    continue;
+                }
+                tokens.push(PolishToken { kind, optional });
+                last_non_pause_pos = Some(pos);
+                continue;
+            }
+        }
+
+        // Explicit prohibitions / negations, excluding non-negation compound words (`特别`, `识别`, `不得不`).
+        let matched_neg = ["不要", "不能", "不许", "禁止", "严禁", "切勿", "请勿", "不得", "别"]
+            .into_iter()
+            .find(|&word| {
+                if !text.starts_with(word) {
+                    return false;
+                }
+                let next_char = text[word.len()..].chars().next();
+                match word {
+                    "别" => !is_non_negation_bie(prev_char, next_char),
+                    "不得" => !is_non_negation_bude(prev_char, next_char),
+                    _ => true,
+                }
+            });
+
+        if let Some(neg_word) = matched_neg {
+            let neg_start = pos;
+            pos += neg_word.len();
+            // Collapse immediately repeated stuttered negations (`不要不要重启`, `不要，呃，别重启`)
+            // while keeping distinct-clause negations (`不要重启，不要关闭`).
+            let is_adjacent_stutter = tokens.last().is_some_and(|t| {
+                matches!(t.kind, PolishTokenKind::Negation)
+                    && last_non_pause_pos.is_some_and(|prev_end| {
+                        strip_filler_pauses(&source[prev_end..neg_start]).is_empty()
+                    })
+            });
+            if is_adjacent_stutter {
+                last_non_pause_pos = Some(pos);
+                continue;
+            }
+            let after_neg = strip_filler_pauses(&source[pos..]);
+            let optional = ["不对", "说错了", "改口", "算了"]
+                .into_iter()
+                .any(|m| after_neg.starts_with(m));
+            tokens.push(PolishToken {
+                kind: PolishTokenKind::Negation,
+                optional,
+            });
+            last_non_pause_pos = Some(pos);
+            continue;
+        }
+
+        pos += first.len_utf8();
+    }
+
+    tokens
+}
+
+fn contains_chinese_numeral_matching(source: &str, target_value: &str) -> bool {
+    let Ok(target_num) = target_value.parse::<u64>() else {
+        return false;
+    };
+    let mut pos = 0usize;
+    while pos < source.len() {
+        if let Some((val, len)) = parse_chinese_small_int(&source[pos..]) {
+            if val == target_num {
+                return true;
+            }
+            pos += len;
+        } else if let Some(ch) = source[pos..].chars().next() {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn verify_polish_integrity(
+    expected_text: &str,
+    actual_text: &str,
+    vocabulary: &[String],
+) -> Option<&'static str> {
+    let raw_tokens = extract_polish_tokens(expected_text);
+    let act_tokens = extract_polish_tokens(actual_text);
+
+    // 1. Prohibition / negation preservation (count + no accidental polarity drop).
+    let req_negs = raw_tokens
+        .iter()
+        .filter(|t| !t.optional && matches!(t.kind, PolishTokenKind::Negation))
+        .count();
+    let act_negs = act_tokens
+        .iter()
+        .filter(|t| matches!(t.kind, PolishTokenKind::Negation))
+        .count();
+    if act_negs < req_negs {
+        return Some("润色可能丢失否定词，已回退 ASR 原文");
+    }
+
+    // Collect actual identifier norms for merge checks (e.g. `GPT 4` -> `GPT-4` where `4` merged into `gpt4`).
+    let act_idents: Vec<(&str, &str)> = act_tokens
+        .iter()
+        .filter_map(|t| match &t.kind {
+            PolishTokenKind::Ident { raw, norm } => Some((raw.as_str(), norm.as_str())),
+            _ => None,
+        })
+        .collect();
+    let vocab_norms: Vec<String> = vocabulary
+        .iter()
+        .map(|w| normalize_ident_key(w))
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    // 2. Numeric parameter & unit preservation (no changed values, changed units, or invented numbers).
+    let req_nums: Vec<(&str, &str)> = raw_tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| match &t.kind {
+            PolishTokenKind::Number { value, unit } if !t.optional => {
+                // If an un-united number directly follows an ident and merged into an actual ident
+                // (e.g. `GPT 4` -> `GPT-4`), let the ident check validate it instead.
+                if unit.is_empty() && idx > 0 {
+                    if let PolishTokenKind::Ident { norm: prev_norm, .. } = &raw_tokens[idx - 1].kind
+                    {
+                        let merged = format!("{prev_norm}{value}");
+                        if act_idents.iter().any(|(_, an)| *an == merged) {
+                            return None;
+                        }
+                    }
+                }
+                Some((value.as_str(), unit.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let act_nums: Vec<(&str, &str)> = act_tokens
+        .iter()
+        .filter_map(|t| match &t.kind {
+            PolishTokenKind::Number { value, unit } => Some((value.as_str(), unit.as_str())),
+            _ => None,
+        })
+        .collect();
+
+    // Every required numeric parameter must appear in order with matching value & canonical unit.
+    let mut act_num_idx = 0usize;
+    for &(rv, ru) in &req_nums {
+        if let Some(rel) = act_nums[act_num_idx..]
+            .iter()
+            .position(|&(av, au)| av == rv && au == ru)
+        {
+            act_num_idx += rel + 1;
+        } else {
+            return Some("润色可能篡改数值参数，已回退 ASR 原文");
+        }
+    }
+    // Reject hallucinated or resurrected (repaired-away) extra numbers in actual output.
+    if act_nums.len() > req_nums.len() {
+        let mut allowed_pool = req_nums.clone();
+        for &(av, au) in &act_nums {
+            if let Some(pos) = allowed_pool
+                .iter()
+                .position(|&(rv, ru)| rv == av && ru == au)
+            {
+                allowed_pool.remove(pos);
+            } else if !(au.is_empty() && contains_chinese_numeral_matching(expected_text, av)) {
+                return Some("润色可能新增或篡改数值参数，已回退 ASR 原文");
+            }
+        }
+    }
+
+    // 3. Technical identifier / term preservation (allowing whitespace/hyphen merges/splits,
+    //    user vocabulary hits, and phonetically plausible ASR typo fixes while blocking unrelated swaps).
+    let req_idents: Vec<(usize, &str, &str)> = raw_tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| match &t.kind {
+            PolishTokenKind::Ident { raw, norm } if !t.optional && !norm.is_empty() => {
+                Some((idx, raw.as_str(), norm.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < req_idents.len() {
+        let (tok_idx, exp_raw, exp_norm) = req_idents[i];
+
+        // Strategy A: Exact normalized match in remaining actual idents.
+        if let Some(rel) = act_idents[j..].iter().position(|(_, an)| *an == exp_norm) {
+            j += rel + 1;
+            i += 1;
+            continue;
+        }
+
+        // Strategy B: Multi-token merge (`read me` -> `README`, `a p i` -> `API`, `git hub` -> `GitHub`).
+        let mut merged_match = None;
+        let mut combined = exp_norm.to_string();
+        for span in 2..=4usize {
+            if i + span > req_idents.len() {
+                break;
+            }
+            combined.push_str(req_idents[i + span - 1].2);
+            if let Some(rel) = act_idents[j..].iter().position(|(_, an)| *an == combined) {
+                merged_match = Some((span, j + rel + 1));
+                break;
+            }
+        }
+        if let Some((span, next_j)) = merged_match {
+            i += span;
+            j = next_j;
+            continue;
+        }
+
+        // Strategy B2: Ident + adjacent unitless Number merged (`GPT 4` -> `GPT-4`).
+        if let Some(PolishToken {
+            kind: PolishTokenKind::Number { value, unit },
+            ..
+        }) = raw_tokens.get(tok_idx + 1)
+        {
+            if unit.is_empty() {
+                let merged_num = format!("{exp_norm}{value}");
+                if let Some(rel) = act_idents[j..].iter().position(|(_, an)| *an == merged_num) {
+                    j += rel + 1;
+                    i += 1;
                     continue;
                 }
             }
-            if parts.last() != Some(&part) {
-                parts.push(part);
+        }
+
+        // Strategy C: Single-token split (`README` -> `read me`, `GitHub` -> `Git Hub`).
+        let mut split_match = None;
+        'outer: for start in j..act_idents.len() {
+            let mut acc = String::new();
+            for span in 2..=4usize {
+                if start + span > act_idents.len() {
+                    break;
+                }
+                acc.push_str(act_idents[start + span - 1].1);
+                if span == 2 {
+                    acc = format!("{}{}", act_idents[start].1, act_idents[start + 1].1);
+                }
+                if acc == exp_norm {
+                    split_match = Some(start + span);
+                    break 'outer;
+                }
             }
-        } else if let Some(negative) = ["不要", "不能", "不许", "不得", "禁止", "别"]
-            .into_iter()
-            .find(|word| text.starts_with(word))
-        {
-            parts.push(negative.to_string());
-            text = &text[negative.len()..];
-        } else {
-            text = &text[first.len_utf8()..];
+        }
+        if let Some(next_j) = split_match {
+            j = next_j;
+            i += 1;
+            continue;
+        }
+
+        // Strategy D: Legitimate ASR typo fix (phonetically plausible correction like `ESR` -> `ASR`,
+        // `slope` -> `slop`, `Tory` -> `Tauri`, or explicitly present in user vocabulary) on a token
+        // that doesn't belong to a later required raw ident.
+        let later_norms: Vec<&str> = req_idents[i + 1..].iter().map(|(_, _, n)| *n).collect();
+        let fuzzy_match = act_idents[j..].iter().position(|(act_raw, act_norm)| {
+            if later_norms.contains(act_norm) {
+                return false;
+            }
+            crate::llm::phonetic::is_phonetically_plausible_correction(exp_raw, act_raw)
+                || (vocab_norms.iter().any(|v| v == act_norm)
+                    && (act_norm.contains(exp_norm) || exp_norm.contains(act_norm)))
+        });
+        if let Some(rel) = fuzzy_match {
+            j += rel + 1;
+            i += 1;
+            continue;
+        }
+
+        return Some("润色可能丢失英文术语，已回退 ASR 原文");
+    }
+
+    // 4. Relative ordering check when both prohibitions and multiple identifiers exist
+    //    (catches moving `"不要"` from one service to another, e.g. `"不要重启 Redis，重启 Nginx"` -> `"重启 Redis，不要重启 Nginx"`).
+    if req_negs > 0 && req_idents.len() >= 2 {
+        let first_req_neg_idx = raw_tokens
+            .iter()
+            .position(|t| !t.optional && matches!(t.kind, PolishTokenKind::Negation));
+        let first_act_neg_idx = act_tokens
+            .iter()
+            .position(|t| matches!(t.kind, PolishTokenKind::Negation));
+        if let (Some(rn_idx), Some(an_idx)) = (first_req_neg_idx, first_act_neg_idx) {
+            let first_ident_after_raw_neg = raw_tokens[rn_idx + 1..].iter().find_map(|t| match &t.kind {
+                PolishTokenKind::Ident { norm, .. } if !t.optional => Some(norm.as_str()),
+                _ => None,
+            });
+            let ident_before_act_neg = act_tokens[..an_idx].iter().any(|t| match &t.kind {
+                PolishTokenKind::Ident { norm, .. } => {
+                    first_ident_after_raw_neg == Some(norm.as_str())
+                }
+                _ => false,
+            });
+            let ident_after_act_neg = act_tokens[an_idx + 1..].iter().any(|t| match &t.kind {
+                PolishTokenKind::Ident { norm, .. } => {
+                    first_ident_after_raw_neg == Some(norm.as_str())
+                }
+                _ => false,
+            });
+            if ident_before_act_neg && !ident_after_act_neg {
+                return Some("润色可能改变否定作用域，已回退 ASR 原文");
+            }
         }
     }
-    parts
+
+    None
 }
 
 fn finish_polish(
     raw_text: &str,
     polished_text: String,
     prompt_template: &str,
+    vocabulary: &[String],
     rules: &[CorrectionRule],
 ) -> (String, Option<String>) {
     if polished_text.trim().is_empty() {
@@ -459,18 +1064,8 @@ fn finish_polish(
         for rule in detect_triggered_correction_rules(&fallback, &final_text, rules) {
             expected = correction::apply_single_rule(&expected, &rule);
         }
-        let expected = instruction_parts(&expected);
-        let actual = instruction_parts(&final_text);
-        let numeric = |part: &&String| part.starts_with(|c: char| c.is_ascii_digit() || c == '-');
-        let mut values = expected.iter().filter(numeric).peekable();
-        let mut words = actual.iter();
-        if expected.iter().any(|part| !words.any(|word| word == part))
-            || (values.peek().is_some() && values.ne(actual.iter().filter(numeric)))
-        {
-            return (
-                fallback,
-                Some("润色可能丢失否定、参数或术语，已回退 ASR 原文".to_string()),
-            );
+        if let Some(reason) = verify_polish_integrity(&expected, &final_text, vocabulary) {
+            return (fallback, Some(reason.to_string()));
         }
     }
     (final_text, None)
@@ -572,6 +1167,7 @@ where
                 raw_text,
                 polished_text,
                 prompt_template,
+                vocabulary,
                 if apply_corr { correction_rules } else { &[] },
             );
             if let Some(reason) = &fallback_reason {
@@ -655,6 +1251,7 @@ pub async fn test_polish_with_rules(
                 raw_text,
                 polished_text,
                 prompt_template,
+                vocabulary,
                 if apply_corr { correction_rules } else { &[] },
             );
             Ok(PlaygroundResult {
@@ -1188,7 +1785,7 @@ mod tests {
         let clean = "不要重启 Redis，把 Nginx 超时设成 15 秒。";
         let prompt = crate::storage::DEFAULT_PROMPT;
         assert_eq!(
-            finish_polish(raw, clean.into(), prompt, &[]),
+            finish_polish(raw, clean.into(), prompt, &[], &[]),
             (clean.into(), None)
         );
         for changed in [
@@ -1200,10 +1797,20 @@ mod tests {
             clean.replace("Nginx", "Apache"),
             clean.replace("Redis", "RedisCluster"),
         ] {
-            let (text, reason) = finish_polish(raw, changed.clone(), prompt, &[]);
+            let (text, reason) = finish_polish(raw, changed.clone(), prompt, &[], &[]);
             assert_eq!(text, raw, "{changed}");
-            assert!(reason.is_some());
+            assert!(reason.is_some(), "expected rejection for: {changed}");
         }
+        // Moving prohibition from Redis to Nginx must be rejected.
+        let moved_neg = finish_polish(
+            "不要重启 Redis，重启 Nginx",
+            "重启 Redis，不要重启 Nginx".into(),
+            prompt,
+            &[],
+            &[],
+        );
+        assert!(moved_neg.1.is_some());
+
         let mut rules = [CorrectionRule {
             wrong: "Redis".into(),
             correct: "Valkey".into(),
@@ -1211,17 +1818,17 @@ mod tests {
         }];
         let corrected = clean.replace("Redis", "Valkey");
         assert_eq!(
-            finish_polish(raw, clean.into(), prompt, &rules),
+            finish_polish(raw, clean.into(), prompt, &[], &rules),
             (corrected.clone(), None)
         );
         rules[0].apply_mode = crate::models::CorrectionApplyMode::SoftHint;
         assert_eq!(
-            finish_polish(raw, corrected.clone(), prompt, &rules),
+            finish_polish(raw, corrected.clone(), prompt, &[], &rules),
             (corrected, None)
         );
         let custom = "Do not restart Redis.";
         assert_eq!(
-            finish_polish(raw, custom.into(), "翻译成英文", &[]),
+            finish_polish(raw, custom.into(), "翻译成英文", &[], &[]),
             (custom.into(), None)
         );
         // Spoken self-correction with a filler pause ("呃") still replaces the old value.
@@ -1230,25 +1837,101 @@ mod tests {
             "把超时设成 15 秒。".into(),
             prompt,
             &[],
+            &[],
         );
-        // Two negations must both survive; only ordinary terms and numbers are deduplicated.
+        // Two separate negations must both survive.
         let two_negations = finish_polish(
             "不要重启，不要关闭 Redis",
             "不要重启，关闭 Redis".into(),
             prompt,
             &[],
+            &[],
         );
-        assert_eq!(
-            (corrected.clone(), two_negations.clone()),
-            (
-                ("把超时设成 15 秒。".to_string(), None),
-                (
-                    "不要重启，不要关闭 Redis".to_string(),
-                    Some("润色可能丢失否定、参数或术语，已回退 ASR 原文".to_string()),
-                ),
-            ),
-            "corrected={corrected:?}; two_negations={two_negations:?}"
+        assert_eq!(corrected, ("把超时设成 15 秒。".to_string(), None));
+        assert_eq!(two_negations.0, "不要重启，不要关闭 Redis");
+        assert!(two_negations.1.is_some());
+    }
+
+    #[test]
+    fn polish_guard_allows_natural_normalization_stutter_cleanup_and_phonetic_fixes() {
+        let prompt = crate::storage::DEFAULT_PROMPT;
+        let vocab = vec!["README".to_string(), "ASR".to_string(), "GPT-4".to_string()];
+
+        // 1. Merging split ASCII tokens (`read me` -> `README`, `git hub` -> `GitHub`, `a p i` -> `API`).
+        let (out, err) = finish_polish(
+            "给项目做一个初步的 read me 页面并推到 git hub 调 a p i。",
+            "给项目做一个初步的 README 页面并推到 GitHub 调 API。".into(),
+            prompt,
+            &vocab,
+            &[],
         );
+        assert_eq!(err, None);
+        assert_eq!(out, "给项目做一个初步的 README 页面并推到 GitHub 调 API。");
+
+        // 2. Spoken Chinese numerals after ASCII prefixes (`S 二` -> `S2`, `S 一 V 就是 S 一` -> `S1`).
+        let (out2, err2) = finish_polish(
+            "最新的 S 二目前可以发布了吗？",
+            "最新的 S2 目前可以发布了吗？".into(),
+            prompt,
+            &vocab,
+            &[],
+        );
+        assert_eq!(err2, None);
+        assert_eq!(out2, "最新的 S2 目前可以发布了吗？");
+
+        let (out3, err3) = finish_polish(
+            "之前是用 S 一 V 就是 S 一写的，现在是 S 二的版本。",
+            "之前是用 S1 写的，现在是 S2 的版本。".into(),
+            prompt,
+            &vocab,
+            &[],
+        );
+        assert_eq!(err3, None);
+        assert_eq!(out3, "之前是用 S1 写的，现在是 S2 的版本。");
+
+        // 3. Classifier after ASCII (`把 PR 一下`, `看 API 一个问题`) must NOT glue `1` onto `PR`/`API`.
+        let (out_cls, err_cls) = finish_polish(
+            "帮我看一下 PR 一个小改动，顺便跑 CI 一次。",
+            "帮我看一下 PR 一个小改动，顺便跑 CI 一次。".into(),
+            prompt,
+            &vocab,
+            &[],
+        );
+        assert_eq!(err_cls, None);
+        assert_eq!(out_cls, "帮我看一下 PR 一个小改动，顺便跑 CI 一次。");
+
+        // 4. Unit canonicalization (`150 毫秒` -> `150ms`, `30 秒` -> `30s`) & hyphenated models (`GPT 4` -> `GPT-4`).
+        let (out4, err4) = finish_polish(
+            "用 GPT 4 把超时设成 30 秒，延迟控制在 150 毫秒内。",
+            "用 GPT-4 把超时设成 30s，延迟控制在 150ms 内。".into(),
+            prompt,
+            &vocab,
+            &[],
+        );
+        assert_eq!(err4, None);
+        assert_eq!(out4, "用 GPT-4 把超时设成 30s，延迟控制在 150ms 内。");
+
+        // 5. Stuttered negation cleanup (`不要不要重启` -> `不要重启`) & non-negation `别`/`不得` words (`特别`/`识别`/`不得不`).
+        let (out5, err5) = finish_polish(
+            "不要不要重启，这个语音识别特别慢，不得不优化。",
+            "不要重启，这个语音识别非常慢，必须优化。".into(),
+            prompt,
+            &vocab,
+            &[],
+        );
+        assert_eq!(err5, None);
+        assert_eq!(out5, "不要重启，这个语音识别非常慢，必须优化。");
+
+        // 6. Legitimate phonetic ASR typo fix (`ESR` -> `ASR`, `slope` -> `slop`).
+        let (out6, err6) = finish_polish(
+            "这个 ESR 模型的去 slope 效果不错。",
+            "这个 ASR 模型的去 slop 效果不错。".into(),
+            prompt,
+            &vocab,
+            &[],
+        );
+        assert_eq!(err6, None);
+        assert_eq!(out6, "这个 ASR 模型的去 slop 效果不错。");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // Shared TypeScript contract strictly mirroring `src-tauri/src/models.rs` and `src-tauri/src/ui_app.rs`.
 
-export const APP_VERSION = "0.2.0";
+export const APP_VERSION = "0.2.1";
 
 export type TriggerMode = "single_or_long" | "hold" | "toggle";
 

@@ -9,6 +9,7 @@ use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{mpsc as tokio_mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 /// Target PCM sample rate expected by all ToSay ASR backends (16 kHz).
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -39,6 +40,8 @@ pub enum CaptureError {
     StreamPlay(String),
     #[error("音频采集线程启动失败: {0}")]
     ThreadStart(String),
+    #[error("录音启动已取消")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +157,7 @@ struct ColdReady {
 }
 
 struct LiveWorker {
+    id: u64,
     control_tx: std_mpsc::Sender<WorkerCmd>,
     thread_handle: std::thread::JoinHandle<()>,
     configured_device: Option<String>,
@@ -161,6 +165,7 @@ struct LiveWorker {
 }
 
 type WarmArmPending = (
+    u64,
     std_mpsc::Sender<WorkerCmd>,
     std_mpsc::Receiver<Result<String, CaptureError>>,
 );
@@ -168,6 +173,7 @@ type WarmArmPending = (
 struct ManagerInner {
     worker: Option<LiveWorker>,
     recording_active: bool,
+    next_worker_id: u64,
 }
 
 /// Manages on-demand and short-term warm standby WASAPI microphone capture (`Send + Sync`).
@@ -194,19 +200,19 @@ impl WarmMicManager {
             inner: Arc::new(Mutex::new(ManagerInner {
                 worker: None,
                 recording_active: false,
+                next_worker_id: 1,
             })),
         }
     }
 
-    /// Arms audio capture, using the live warm standby stream if healthy and matching `cfg.input_device`,
-    /// otherwise cold-starting WASAPI and waiting up to `cfg.wait_first_frame_ms` for the first frame.
-    pub fn arm_recording(&self, cfg: &AudioConfig) -> Result<ArmedStart, CaptureError> {
+    /// Fast-path (<1ms) arming from an already-hot WASAPI warm standby stream.
+    /// Returns `None` if a cold WASAPI start is required (or if the warm stream had expired/errored).
+    pub fn try_arm_warm(&self, cfg: &AudioConfig) -> Option<ArmedStart> {
         let start_inst = Instant::now();
         let requested_device = normalize_device_pref(cfg.input_device.as_deref());
         let (pcm_tx, pcm_rx) = tokio_mpsc::unbounded_channel();
         let (level_tx, level_rx) = watch::channel(0.0f32);
 
-        // 1. Try instant warm arm if a healthy matching worker is sitting in warm standby.
         let mut stale_worker: Option<LiveWorker> = None;
         let warm_attempt: Option<WarmArmPending> = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -216,6 +222,7 @@ impl WarmMicManager {
                 if device_matches && healthy && !guard.recording_active {
                     let (reply_tx, reply_rx) = std_mpsc::channel();
                     let tx = worker.control_tx.clone();
+                    let wid = worker.id;
                     if tx
                         .send(WorkerCmd::Arm {
                             pre_roll_ms: cfg.pre_roll_ms.min(300),
@@ -226,7 +233,7 @@ impl WarmMicManager {
                         .is_ok()
                     {
                         guard.recording_active = true;
-                        Some((tx, reply_rx))
+                        Some((wid, tx, reply_rx))
                     } else {
                         // Worker already exited on idle timeout right before Arm; reap cleanly.
                         stale_worker = guard.worker.take();
@@ -246,49 +253,68 @@ impl WarmMicManager {
             let _ = old.thread_handle.join();
         }
 
-        if let Some((control_tx, reply_rx)) = warm_attempt {
-            match reply_rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(Ok(device_name)) => {
-                    let prepare_ms = start_inst.elapsed().as_millis() as u64;
-                    tracing::info!(
-                        device = %device_name,
-                        was_warm = true,
-                        prepare_ms,
-                        pre_roll_ms = cfg.pre_roll_ms.min(300),
-                        "Armed recording instantaneously from warm standby"
-                    );
-                    return Ok(ArmedStart {
-                        session: ArmedRecording {
-                            manager: self.clone(),
-                            control_tx: Some(control_tx),
-                            device_name: device_name.clone(),
-                            fallback_retain_secs: cfg.retain_mic_idle_secs.min(600),
-                            fallback_pre_roll_ms: cfg.pre_roll_ms.min(300),
-                        },
-                        pcm_rx,
-                        level_rx,
-                        device_name,
-                        was_warm: true,
-                        prepare_ms,
-                        waited_first_frame_ms: 0,
-                    });
-                }
-                Ok(Err(_)) | Err(_) => {
-                    // Warm stream died or raced idle exit; reap and fall through to cold start.
-                    let dead = {
-                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (worker_id, control_tx, reply_rx) = warm_attempt?;
+        match reply_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(device_name)) => {
+                let prepare_ms = start_inst.elapsed().as_millis() as u64;
+                tracing::info!(
+                    device = %device_name,
+                    was_warm = true,
+                    prepare_ms,
+                    pre_roll_ms = cfg.pre_roll_ms.min(300),
+                    "Armed recording instantaneously from warm standby"
+                );
+                Some(ArmedStart {
+                    session: ArmedRecording {
+                        manager: self.clone(),
+                        worker_id,
+                        control_tx: Some(control_tx),
+                        device_name: device_name.clone(),
+                        fallback_retain_secs: cfg.retain_mic_idle_secs.min(600),
+                        fallback_pre_roll_ms: cfg.pre_roll_ms.min(300),
+                    },
+                    pcm_rx,
+                    level_rx,
+                    device_name,
+                    was_warm: true,
+                    prepare_ms,
+                    waited_first_frame_ms: 0,
+                })
+            }
+            Ok(Err(_)) | Err(_) => {
+                // Warm stream died or raced idle exit; reap and let caller fall through to cold start.
+                let dead = {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.worker.as_ref().map(|w| w.id) == Some(worker_id) {
                         guard.recording_active = false;
                         guard.worker.take()
-                    };
-                    if let Some(w) = dead {
-                        let _ = w.control_tx.send(WorkerCmd::Release);
-                        let _ = w.thread_handle.join();
+                    } else {
+                        None
                     }
+                };
+                if let Some(w) = dead {
+                    let _ = w.control_tx.send(WorkerCmd::Release);
+                    let _ = w.thread_handle.join();
                 }
+                None
             }
         }
+    }
 
-        // 2. Cold start: create fresh WASAPI worker and wait up to `wait_first_frame_ms` for first frame.
+    /// Cold-starts a fresh WASAPI worker and waits up to `cfg.wait_first_frame_ms` for the first frame.
+    /// Respects `cancel` promptly during both first-frame wait and worker registration without touching
+    /// any subsequently started session's worker.
+    pub fn arm_cold_cancellable(
+        &self,
+        cfg: &AudioConfig,
+        cancel: &CancellationToken,
+    ) -> Result<ArmedStart, CaptureError> {
+        if cancel.is_cancelled() {
+            return Err(CaptureError::Cancelled);
+        }
+
+        let start_inst = Instant::now();
+        let requested_device = normalize_device_pref(cfg.input_device.as_deref());
         let (cold_pcm_tx, cold_pcm_rx) = tokio_mpsc::unbounded_channel();
         let (cold_level_tx, cold_level_rx) = watch::channel(0.0f32);
         let (control_tx, control_rx) = std_mpsc::channel::<WorkerCmd>();
@@ -296,6 +322,7 @@ impl WarmMicManager {
         let stream_errored = Arc::new(AtomicBool::new(false));
         let worker_errored = Arc::clone(&stream_errored);
         let cfg_clone = cfg.clone();
+        let worker_cancel = cancel.clone();
 
         let thread_handle = std::thread::Builder::new()
             .name("tosay-wasapi-worker".to_string())
@@ -307,6 +334,7 @@ impl WarmMicManager {
                     control_rx,
                     ready_tx,
                     worker_errored,
+                    worker_cancel,
                 );
             })
             .map_err(|e| CaptureError::ThreadStart(e.to_string()))?;
@@ -324,15 +352,25 @@ impl WarmMicManager {
         };
 
         let tx_for_session = control_tx.clone();
-        let prev_worker = {
+        let (worker_id, prev_worker) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.is_cancelled() {
+                drop(guard);
+                let _ = control_tx.send(WorkerCmd::Release);
+                let _ = thread_handle.join();
+                return Err(CaptureError::Cancelled);
+            }
+            let wid = guard.next_worker_id;
+            guard.next_worker_id = guard.next_worker_id.saturating_add(1);
             guard.recording_active = true;
-            guard.worker.replace(LiveWorker {
+            let prev = guard.worker.replace(LiveWorker {
+                id: wid,
                 control_tx,
                 thread_handle,
                 configured_device: requested_device,
                 stream_errored,
-            })
+            });
+            (wid, prev)
         };
         if let Some(old) = prev_worker {
             let _ = old.control_tx.send(WorkerCmd::Release);
@@ -351,6 +389,7 @@ impl WarmMicManager {
         Ok(ArmedStart {
             session: ArmedRecording {
                 manager: self.clone(),
+                worker_id,
                 control_tx: Some(tx_for_session),
                 device_name: cold_ready.device_name.clone(),
                 fallback_retain_secs: cfg.retain_mic_idle_secs.min(600),
@@ -363,6 +402,15 @@ impl WarmMicManager {
             prepare_ms,
             waited_first_frame_ms: cold_ready.waited_first_frame_ms,
         })
+    }
+
+    /// Arms audio capture, using the live warm standby stream if healthy and matching `cfg.input_device`,
+    /// otherwise cold-starting WASAPI and waiting up to `cfg.wait_first_frame_ms` for the first frame.
+    pub fn arm_recording(&self, cfg: &AudioConfig) -> Result<ArmedStart, CaptureError> {
+        if let Some(warm) = self.try_arm_warm(cfg) {
+            return Ok(warm);
+        }
+        self.arm_cold_cancellable(cfg, &CancellationToken::new())
     }
 
     /// Immediately drops any idle warm standby WASAPI stream (no-op while a recording is active).
@@ -402,9 +450,12 @@ impl WarmMicManager {
         guard.worker.is_some() && !guard.recording_active
     }
 
-    fn finish_recording_slot(&self, reap_worker: bool) {
+    fn finish_recording_slot(&self, worker_id: u64, reap_worker: bool) {
         let to_join = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.worker.as_ref().map(|w| w.id) != Some(worker_id) {
+                return;
+            }
             guard.recording_active = false;
             if reap_worker {
                 guard.worker.take()
@@ -424,6 +475,7 @@ impl WarmMicManager {
 /// or immediately releases the WASAPI mic stream when `cfg.retain_mic_idle_secs == 0`.
 pub struct ArmedRecording {
     manager: WarmMicManager,
+    worker_id: u64,
     control_tx: Option<std_mpsc::Sender<WorkerCmd>>,
     device_name: String,
     fallback_retain_secs: u64,
@@ -457,7 +509,8 @@ impl ArmedRecording {
                 peak_rms: 0.0,
                 reason: IgnoreReason::TooShort,
             });
-        self.manager.finish_recording_slot(retain_secs == 0);
+        self.manager
+            .finish_recording_slot(self.worker_id, retain_secs == 0);
         result
     }
 
@@ -475,7 +528,8 @@ impl ArmedRecording {
             });
         }
         let _ = ack_rx.recv_timeout(Duration::from_secs(2));
-        self.manager.finish_recording_slot(retain_secs == 0);
+        self.manager
+            .finish_recording_slot(self.worker_id, retain_secs == 0);
     }
 }
 
@@ -490,7 +544,7 @@ impl Drop for ArmedRecording {
             });
             let _ = ack_rx.recv_timeout(Duration::from_secs(1));
             self.manager
-                .finish_recording_slot(self.fallback_retain_secs == 0);
+                .finish_recording_slot(self.worker_id, self.fallback_retain_secs == 0);
         }
     }
 }
@@ -764,7 +818,13 @@ fn run_warm_worker_thread(
     control_rx: std_mpsc::Receiver<WorkerCmd>,
     ready_tx: std_mpsc::Sender<Result<ColdReady, CaptureError>>,
     stream_errored: Arc<AtomicBool>,
+    cancel: CancellationToken,
 ) {
+    if cancel.is_cancelled() {
+        let _ = ready_tx.send(Err(CaptureError::Cancelled));
+        return;
+    }
+
     let (device, device_name) = match resolve_input_device(cfg.input_device.as_deref()) {
         Ok(d) => d,
         Err(err) => {
@@ -828,14 +888,36 @@ fn run_warm_worker_thread(
         return;
     }
 
-    // Cold-start readiness gate: wait until first real WASAPI audio frame arrives (capped at wait_first_frame_ms).
+    // Cold-start readiness gate: wait until first real WASAPI audio frame arrives
+    // (capped at wait_first_frame_ms), waking every 15ms to honor Esc/stop cancellation immediately.
     let waited_first_frame_ms = if let Some(rx) = ff_rx {
         let wait_start = Instant::now();
-        let _ = rx.recv_timeout(Duration::from_millis(wait_first_ms));
+        let deadline = wait_start + Duration::from_millis(wait_first_ms);
+        loop {
+            if cancel.is_cancelled() {
+                drop(stream);
+                let _ = ready_tx.send(Err(CaptureError::Cancelled));
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(15))) {
+                Ok(()) | Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
         wait_start.elapsed().as_millis() as u64
     } else {
         0
     };
+
+    if cancel.is_cancelled() {
+        drop(stream);
+        let _ = ready_tx.send(Err(CaptureError::Cancelled));
+        return;
+    }
 
     if ready_tx
         .send(Ok(ColdReady {
@@ -1962,5 +2044,18 @@ mod tests {
         // Corrupt / truncated headers rejected cleanly
         assert!(decode_wav_to_captured_audio(b"not a wav").is_err());
         assert!(decode_wav_to_captured_audio(&wav[..44]).is_err());
+    }
+
+    #[test]
+    fn arm_cold_cancellable_exits_immediately_when_cancelled() {
+        let mgr = WarmMicManager::new();
+        let cfg = AudioConfig::default();
+        assert!(mgr.try_arm_warm(&cfg).is_none());
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let res = mgr.arm_cold_cancellable(&cfg, &cancel);
+        assert!(matches!(res, Err(CaptureError::Cancelled)));
+        assert!(!mgr.has_warm_standby());
     }
 }

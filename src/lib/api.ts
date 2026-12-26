@@ -1549,12 +1549,12 @@ export const api = {
       new URLSearchParams(window.location.search).get("mockUpdate") === "1"
     ) {
       return {
-        version: "0.2.1",
+        version: "0.2.2",
         current_version: APP_VERSION,
         notes: "将通过新版官方安装程序静默完成升级并自动重启。",
         staged_at: new Date().toISOString(),
         staged_exe_path:
-          "C:\\Users\\demo\\AppData\\Local\\ToSay\\pending-update\\ToSay_0.2.1_x64-setup.exe",
+          "C:\\Users\\demo\\AppData\\Local\\ToSay\\pending-update\\ToSay_0.2.2_x64-setup.exe",
         is_installer: true,
       };
     }

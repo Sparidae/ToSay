@@ -1,5 +1,5 @@
 use crate::asr::AsrSession;
-use crate::audio::{ArmedRecording, ArmedStart, CaptureResult, WarmMicManager};
+use crate::audio::{ArmedRecording, ArmedStart, CaptureError, CaptureResult, WarmMicManager};
 use crate::ipc::{self, IpcEvent, IpcRequest, IpcResponse};
 use crate::models::{
     sanitize_error_message, sort_vocabulary_by_hits, AppConfig, AsrProviderKind, AsrResult,
@@ -1704,6 +1704,112 @@ impl DaemonCtx {
         Ok(result)
     }
 
+    fn activate_armed_recording(
+        self: &Arc<Self>,
+        session_id: u64,
+        force_raw: bool,
+        cfg_snapshot: AppConfig,
+        vocab_snapshot: Vec<String>,
+        session_cancel: CancellationToken,
+        started: ArmedStart,
+    ) {
+        let ArmedStart {
+            session: capture_session,
+            pcm_rx,
+            mut level_rx,
+            device_name,
+            was_warm,
+            prepare_ms,
+            waited_first_frame_ms,
+        } = started;
+
+        let still_active = {
+            let sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+            !session_cancel.is_cancelled()
+                && sm.phase() == DaemonPhase::Recording
+                && sm.active_session_id() == Some(session_id)
+        };
+        if !still_active {
+            let audio_cfg = cfg_snapshot.audio;
+            tokio::task::spawn_blocking(move || {
+                capture_session.cancel(&audio_cfg);
+            });
+            return;
+        }
+
+        let asr_session = crate::asr::start_session(
+            &cfg_snapshot,
+            &vocab_snapshot,
+            pcm_rx,
+            session_cancel.clone(),
+        );
+
+        // Forward live WASAPI RMS levels atomically to the pure Win32 overlay capsule.
+        let level_sink = self.overlay.audio_level_sink();
+        let level_cancel = session_cancel.clone();
+        let level_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = level_cancel.cancelled() => break,
+                    changed = level_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let lvl = *level_rx.borrow();
+                        level_sink.store(lvl.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                    }
+                }
+            }
+            level_sink.store(0.0f32.to_bits(), Ordering::Relaxed);
+        });
+
+        let mut stale_cleanup: Option<(ArmedRecording, AsrSession, tokio::task::JoinHandle<()>)> =
+            None;
+        {
+            let sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+            if session_cancel.is_cancelled()
+                || sm.phase() != DaemonPhase::Recording
+                || sm.active_session_id() != Some(session_id)
+            {
+                stale_cleanup = Some((capture_session, asr_session, level_task));
+            } else {
+                let mut active = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
+                *active = Some(ActiveSession {
+                    session_id,
+                    force_raw,
+                    asr_provider: cfg_snapshot.asr.active_provider,
+                    cancel: session_cancel,
+                    capture: Some(capture_session),
+                    asr: Some(asr_session),
+                    level_task: Some(level_task),
+                });
+            }
+        }
+
+        if let Some((cap, asr, lt)) = stale_cleanup {
+            lt.abort();
+            asr.abort();
+            let audio_cfg = cfg_snapshot.audio;
+            tokio::task::spawn_blocking(move || {
+                cap.cancel(&audio_cfg);
+            });
+            return;
+        }
+
+        // Only play optional start cue and flip capsule to Recording AFTER hardware audio is ready.
+        if cfg_snapshot.sounds.play_start_cue {
+            self.play_cue(SoundCue::Start);
+        }
+        self.overlay.set_state(OverlayState::Recording {
+            started_at: Instant::now(),
+            force_raw,
+        });
+        self.publish_status_and_tray(None);
+        tracing::info!(
+            "Session #{session_id} recording started on '{device_name}' (force_raw={force_raw}, warm={was_warm}, prepare_ms={prepare_ms}, first_frame_ms={waited_first_frame_ms})"
+        );
+    }
+
     fn handle_hotkey_action(self: &Arc<Self>, action: HotkeyAction) {
         match action {
             HotkeyAction::StartRecording { force_raw } => {
@@ -1736,77 +1842,85 @@ impl DaemonCtx {
                     return;
                 }
 
-                let ArmedStart {
-                    session: capture_session,
-                    pcm_rx,
-                    mut level_rx,
-                    device_name,
-                    was_warm,
-                    prepare_ms,
-                    waited_first_frame_ms,
-                } = match self.mic_manager.arm_recording(&cfg_snapshot.audio) {
-                    Ok(started) => started,
-                    Err(err) => {
-                        let clean = sanitize_error_message(&err.to_string());
-                        tracing::error!("Microphone capture failed to start: {clean}");
-                        self.abort_session_clean(session_id, Some(clean), true);
-                        return;
-                    }
-                };
-
                 let session_cancel = CancellationToken::new();
-                let asr_session = crate::asr::start_session(
-                    &cfg_snapshot,
-                    &vocab_snapshot,
-                    pcm_rx,
-                    session_cancel.clone(),
-                );
 
-                // Forward live WASAPI RMS levels atomically to the pure Win32 overlay capsule.
-                let level_sink = self.overlay.audio_level_sink();
-                let level_cancel = session_cancel.clone();
-                let level_task = tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = level_cancel.cancelled() => break,
-                            changed = level_rx.changed() => {
-                                if changed.is_err() {
-                                    break;
-                                }
-                                let lvl = *level_rx.borrow();
-                                level_sink.store(lvl.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    level_sink.store(0.0f32.to_bits(), Ordering::Relaxed);
-                });
+                // Fast path: if WASAPI warm standby is already live (<1ms), jump straight to Recording
+                // with zero "启动麦克风…" flash.
+                if let Some(warm_started) = self.mic_manager.try_arm_warm(&cfg_snapshot.audio) {
+                    self.activate_armed_recording(
+                        session_id,
+                        force_raw,
+                        cfg_snapshot,
+                        vocab_snapshot,
+                        session_cancel,
+                        warm_started,
+                    );
+                    return;
+                }
 
-                let started_at = Instant::now();
+                // Cold path: show immediate visual feedback ("启动麦克风…") at 0ms while starting
+                // WASAPI asynchronously off the daemon loop so Esc/stop remains instantly responsive.
                 {
                     let mut active = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
                     *active = Some(ActiveSession {
                         session_id,
                         force_raw,
                         asr_provider: cfg_snapshot.asr.active_provider,
-                        cancel: session_cancel,
-                        capture: Some(capture_session),
-                        asr: Some(asr_session),
-                        level_task: Some(level_task),
+                        cancel: session_cancel.clone(),
+                        capture: None,
+                        asr: None,
+                        level_task: None,
                     });
                 }
-
-                // Only show Recording capsule and optional start cue AFTER hardware audio is ready.
-                if cfg_snapshot.sounds.play_start_cue {
-                    self.play_cue(SoundCue::Start);
-                }
-                self.overlay.set_state(OverlayState::Recording {
-                    started_at,
-                    force_raw,
-                });
+                self.overlay
+                    .set_state(OverlayState::PreparingMic { force_raw });
                 self.publish_status_and_tray(None);
-                tracing::info!(
-                    "Session #{session_id} recording started on '{device_name}' (force_raw={force_raw}, warm={was_warm}, prepare_ms={prepare_ms}, first_frame_ms={waited_first_frame_ms})"
-                );
+
+                let ctx = Arc::clone(self);
+                tokio::spawn(async move {
+                    let mic = ctx.mic_manager.clone();
+                    let audio_cfg = cfg_snapshot.audio.clone();
+                    let arm_cancel = session_cancel.clone();
+                    let arm_res = tokio::task::spawn_blocking(move || {
+                        mic.arm_cold_cancellable(&audio_cfg, &arm_cancel)
+                    })
+                    .await;
+
+                    match arm_res {
+                        Ok(Ok(cold_started)) => {
+                            ctx.activate_armed_recording(
+                                session_id,
+                                force_raw,
+                                cfg_snapshot,
+                                vocab_snapshot,
+                                session_cancel,
+                                cold_started,
+                            );
+                        }
+                        Ok(Err(CaptureError::Cancelled)) => {
+                            tracing::debug!(
+                                "Session #{session_id} cold microphone startup cancelled"
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            if !session_cancel.is_cancelled() {
+                                let clean = sanitize_error_message(&err.to_string());
+                                tracing::error!("Microphone capture failed to start: {clean}");
+                                ctx.abort_session_clean(session_id, Some(clean), true);
+                            }
+                        }
+                        Err(join_err) => {
+                            if !session_cancel.is_cancelled() {
+                                tracing::error!("Microphone startup task panicked: {join_err}");
+                                ctx.abort_session_clean(
+                                    session_id,
+                                    Some("启动麦克风失败".to_string()),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                });
             }
             HotkeyAction::StopRecording => {
                 let session_id = {

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Single source of truth for ToSay runtime version (must match Cargo.toml, package.json, tauri.conf.json).
-pub const APP_VERSION: &str = "0.2.0";
+pub const APP_VERSION: &str = "0.2.1";
 
 /// Embedded Win32 `.rc` icon resource IDs (compiled in `build.rs`).
 pub const ICON_RES_APP: u16 = 32512;
@@ -1907,7 +1907,7 @@ mod tests {
     #[test]
     fn version_constant_matches_cargo_pkg() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "0.2.0");
+        assert_eq!(APP_VERSION, "0.2.1");
     }
 
     #[test]

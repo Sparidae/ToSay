@@ -5,6 +5,18 @@ All notable changes to **ToSay** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+### Added
+- **冷启动麦克风即时跟手反馈**：麦克风从冷态启动 Windows WASAPI 时，按下热键 **0ms 立即弹出胶囊显示「启动麦克风…」**（暖琥珀呼吸灯，暂不播开始提示音），后台异步非阻塞等待硬件首帧就绪后平滑切换为「录音中」声波胶囊并播放开始提示音；热待机状态仍保持 0ms 直接进入录音无闪烁；冷启动期间随时支持 `Esc` 或松手即时取消。
+
+### Fixed
+- **修复默认润色后置完整性守卫的过度误拦（「润色可能丢失否定、参数或术语」）**：
+  - 放行合理的英文词合并/拆分与格式规范（如 `read me → README`、`git hub → GitHub`、`GPT 4 → GPT-4`、`150 毫秒 → 150ms`、`30 秒 → 30s`）；
+  - 支持短英文前缀后的中文数字读法归一（如 `S 一 → S1`、`S 二 → S2`），同时避免将量词/短语误拼（如 `PR 一下`、`API 一个`）；
+  - 放行常见中文口语自修复/口吃清理（如 `S 一 V 就是 S 一 → S1`、`不要不要重启 → 不要重启`）及合法读音/热词拼写纠错（如 `ESR → ASR`、`slope → slop`）；
+  - 排除「特别 / 识别 / 区别 / 别人 / 不得不」等非否定常用词对否定守卫的误触发，同时继续严格拦截真实的丢否定词、改变否定作用域、篡改/编造数值参数及无关服务名替换，并细化回退原因提示。
+
 ## [0.2.0] - 2026-12-26
 
 首个公开开源版本（采用 `MITNC-1.0` 协议），面向 Windows 10/11 (x64) 提供单 `.exe` 双模式极轻语音输入体验。

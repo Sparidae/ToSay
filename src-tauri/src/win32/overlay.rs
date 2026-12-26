@@ -15,6 +15,7 @@ pub enum OverlayAction {
 #[derive(Debug, Clone)]
 pub enum OverlayState {
     Hidden,
+    PreparingMic { force_raw: bool },
     Recording { started_at: Instant, force_raw: bool },
     Transcribing {
         started_at: Instant,
@@ -34,6 +35,15 @@ pub enum OverlayState {
         duration_ms: u64,
     },
     ToastError { text: String, duration_ms: u64 },
+}
+
+/// Concise Chinese label shown immediately while cold-starting WASAPI audio capture.
+pub fn format_preparing_mic_label(force_raw: bool) -> &'static str {
+    if force_raw {
+        "纯识别 · 启动麦克风…"
+    } else {
+        "启动麦克风…"
+    }
 }
 
 /// Concise Chinese ASR stage label rendered in the pure Win32 overlay capsule during Stage 1.
@@ -426,7 +436,8 @@ mod platform {
                 OverlayState::Hidden => {
                     self.hide();
                 }
-                OverlayState::Recording { .. }
+                OverlayState::PreparingMic { .. }
+                | OverlayState::Recording { .. }
                 | OverlayState::Transcribing { .. }
                 | OverlayState::Polishing { .. } => {
                     self.set_click_through(true);
@@ -542,6 +553,14 @@ mod platform {
             let (label, dot_color, text_color, show_bars, pulse_dot, action_btn_label) =
                 match &self.state {
                     OverlayState::Hidden => return,
+                    OverlayState::PreparingMic { force_raw } => (
+                        format_preparing_mic_label(*force_raw).to_string(),
+                        COLOR_DOT_TRANSCRIBING,
+                        COLOR_TEXT_PRIMARY,
+                        false,
+                        true,
+                        None,
+                    ),
                     OverlayState::Recording {
                         started_at,
                         force_raw,
@@ -1530,6 +1549,12 @@ mod tests {
         let truncated = truncate_overlay_text(long, 12);
         assert_eq!(truncated.chars().count(), 12);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn formats_preparing_mic_labels_cleanly() {
+        assert_eq!(format_preparing_mic_label(false), "启动麦克风…");
+        assert_eq!(format_preparing_mic_label(true), "纯识别 · 启动麦克风…");
     }
 
     #[test]
