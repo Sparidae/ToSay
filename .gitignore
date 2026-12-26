@@ -1,0 +1,25 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+release-assets/
+release-notes.md
+
+# Logs & temp
+*.log
+logs/
+*.tmp
+*.bak
+
+# Local secrets & user data (never commit)
+.env
+.env.*
+config.local.toml
+portable
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

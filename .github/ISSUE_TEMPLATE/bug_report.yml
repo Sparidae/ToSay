@@ -1,0 +1,42 @@
+name: Bug Report
+description: 反馈使用过程中遇到的问题或异常
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简述你遇到了什么问题，以及预期行为。
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 按下热键...
+        2. 切换到目标窗口...
+        3. 观察到...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ToSay 版本
+      placeholder: "例如 v0.2.0"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 系统与引擎配置
+      placeholder: "例如 Windows 11 24H2 / 阿里云百炼实时 / DeepSeek 润色"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（可选，请注意脱敏）
+      description: 可粘贴 %APPDATA%\ToSay\logs\tosay-daemon.log 中的报错片段，上传前请确认不含个人隐私内容。
+      render: text

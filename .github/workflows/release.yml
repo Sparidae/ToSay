@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows NSIS Installer
+    runs-on: windows-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Invalid release tag '$tag'. Expected format: vX.Y.Z"
+          }
+          $version = $tag.TrimStart('v')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify version truth sources match tag
+        shell: pwsh
+        run: |
+          $expected = "${{ steps.meta.outputs.version }}"
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = ([regex]::Match((Get-Content src-tauri/Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $models = ([regex]::Match((Get-Content src-tauri/src/models.rs -Raw), 'pub const APP_VERSION:\s*&str\s*=\s*"([^"]+)"')).Groups[1].Value
+          $ts = ([regex]::Match((Get-Content src/types/tosay.ts -Raw), 'export const APP_VERSION\s*=\s*"([^"]+)"')).Groups[1].Value
+
+          $mismatches = @()
+          if ($pkg -ne $expected) { $mismatches += "package.json=$pkg" }
+          if ($tauri -ne $expected) { $mismatches += "tauri.conf.json=$tauri" }
+          if ($cargo -ne $expected) { $mismatches += "Cargo.toml=$cargo" }
+          if ($models -ne $expected) { $mismatches += "models.rs=$models" }
+          if ($ts -ne $expected) { $mismatches += "tosay.ts=$ts" }
+
+          if ($mismatches.Count -gt 0) {
+            throw "Version mismatch against tag v$expected`: $($mismatches -join ', ')"
+          }
+          Write-Host "All version truth sources verified at $expected"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Rust clippy & unit tests
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Build Tauri NSIS installer
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Prepare release assets & SHA256SUMS.txt
+        id: assets
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $installerName = "ToSay_${version}_x64-setup.exe"
+          $installerPath = Join-Path "src-tauri\target\release\bundle\nsis" $installerName
+          if (-not (Test-Path $installerPath)) {
+            throw "Expected NSIS installer not found at $installerPath"
+          }
+
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $outInstaller = Join-Path "release-assets" $installerName
+          Copy-Item $installerPath $outInstaller -Force
+
+          $hash = (Get-FileHash -Algorithm SHA256 $outInstaller).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path "release-assets" "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, "$hash  $installerName`n", [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Prepared $installerName (SHA256: $hash)"
+          "installer=$outInstaller" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sums=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $sha256 = "${{ steps.assets.outputs.sha256 }}"
+          $installerName = "ToSay_${version}_x64-setup.exe"
+          $body = ""
+
+          if (Test-Path "CHANGELOG.md") {
+            $raw = Get-Content "CHANGELOG.md" -Raw
+            $pattern = "(?ms)^##\s+\[$([regex]::Escape($version))\][^\r\n]*\r?\n(.*?)(?=^##\s+\[|\z)"
+            $m = [regex]::Match($raw, $pattern)
+            if ($m.Success) {
+              $body = $m.Groups[1].Value.Trim()
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($body)) {
+            $body = "ToSay v$version Windows x64 正式发布。"
+          }
+
+          $fence = '```'
+          $fullNotes = $body + "`n`n---`n`n### 校验信息（SHA-256）`n" + $fence + "text`n$sha256  $installerName`n" + $fence + "`n"
+
+          [System.IO.File]::WriteAllText("release-notes.md", $fullNotes, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $installer = "${{ steps.assets.outputs.installer }}"
+          $sums = "${{ steps.assets.outputs.sums }}"
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $installer $sums --clobber
+            gh release edit $tag --title "ToSay $tag" --notes-file release-notes.md
+          } else {
+            gh release create $tag $installer $sums `
+              --title "ToSay $tag" `
+              --notes-file release-notes.md `
+              --verify-tag
+          }
