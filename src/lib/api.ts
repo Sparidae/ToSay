@@ -11,6 +11,8 @@ import {
   type CorrectionRule,
   type DailyStat,
   type DaemonStatus,
+  type DictationDraft,
+  type DraftAction,
   type FailedRecording,
   type HistoryEntry,
   type HistoryPage,
@@ -403,12 +405,13 @@ function createInitialMockState() {
       wh_keyboard_ll: { hits: 3, last_used_at: makeRecentIso(1420) },
       ws_ex_noactivate: { hits: 2, last_used_at: makeRecentIso(410) },
     },
-    pricing_ledger_version: 1,
+    pricing_ledger_version: 2,
   };
 
   const history: HistoryEntry[] = [
     {
       id: "mock-h-1",
+      delivery: "copied",
       timestamp: makeRecentIso(6),
       target_app: "antigravity.exe",
       audio_duration_ms: 5800,
@@ -447,6 +450,7 @@ function createInitialMockState() {
     },
     {
       id: "mock-h-3",
+      delivery: "failed",
       timestamp: makeRecentIso(75),
       target_app: "weixin.exe",
       audio_duration_ms: 2100,
@@ -496,7 +500,7 @@ function createInitialMockState() {
       llm_latency_ms: 30010,
       llm_usage: null,
       final_text: "那个 WS_EX_NOACTIVATE 加上去之后浮条果然不会抢终端焦点了",
-      fallback_reason: "SSE 流式空闲超时（30000ms 无字节），已自动回退 ASR 原文",
+      fallback_reason: "LLM 流式空闲超时（30s 无生成进展），已回退 ASR 原文",
     },
     {
       id: "mock-h-6",
@@ -626,6 +630,16 @@ function createInitialMockState() {
     pending_failed_count: 0,
   };
 
+  const draft: DictationDraft = {
+    revision: 0,
+    active: false,
+    busy: false,
+    armed: false,
+    segments: ["会议改到明天下午三点。", "请大家提前发一下进度。"].map((text, i) => ({
+      id: String(i + 1), raw_text: text, text,
+    })),
+    result: "",
+  };
   const failedRecordings: FailedRecording[] = [];
   const pendingVocabulary: PendingVocabularyWord[] = [];
   const suppressedVocabulary: SuppressedVocabularyWord[] = [];
@@ -634,6 +648,8 @@ function createInitialMockState() {
     config,
     stats,
     history,
+    resolvedInbox: new Set<string>(),
+    draft,
     failedRecordings,
     vocabulary,
     pendingVocabulary,
@@ -663,13 +679,23 @@ function createMockPricingLedger(): PricingLedgerSnapshot {
   )}-${pad(bj.getUTCDate())} ${pad(hour)}:${pad(bj.getUTCMinutes())}`;
 
   return {
-    ledger_version: 1,
+    ledger_version: 2,
     current_beijing_time: currentBeijingTime,
     current_beijing_off_peak: isOffPeak,
     current_period_label: isOffPeak
       ? "DeepSeek 非高峰时段（5 折）"
       : "DeepSeek 标准时段（原价）",
     asr_rules: [
+      ...["qwen-audio-3.1-asr-flash-message", "qwen-audio-3.1-asr-flash-streaming", "qwen-audio-3.1-asr-flash"].map((model) => ({
+        model,
+        provider_label: "阿里云百炼",
+        effective_from: "2026-12-30T00:00:00+08:00",
+        effective_until: null,
+        input_per_1m_cny: model.endsWith("-flash") ? 0.8 : 6,
+        output_per_1m_cny: model.endsWith("-flash") ? 2.7 : 4.5,
+        promo_note: null,
+        source_note: "help.aliyun.com 华北2(北京)",
+      })),
       {
         model: "qwen3-asr-flash-realtime",
         provider_label: "阿里云百炼",
@@ -1312,6 +1338,74 @@ export const api = {
     return structuredClone(mockState.stats);
   },
 
+  async getInbox(): Promise<HistoryEntry[]> {
+    if (isTauriRuntime()) return invoke<HistoryEntry[]>("get_inbox");
+    return mockState.history.filter((entry) =>
+      (entry.delivery === "copied" || entry.delivery === "failed") &&
+      !mockState.resolvedInbox.has(entry.id)
+    );
+  },
+
+  async resolveInbox(ids: string[]): Promise<void> {
+    if (isTauriRuntime()) return invoke<void>("resolve_inbox", { ids });
+    ids.forEach((id) => mockState.resolvedInbox.add(id));
+  },
+
+  async getDraft(): Promise<DictationDraft> {
+    if (isTauriRuntime()) return invoke<DictationDraft>("get_draft");
+    return structuredClone(mockState.draft);
+  },
+
+  async draftAction(action: DraftAction): Promise<DictationDraft> {
+    if (isTauriRuntime()) return invoke<DictationDraft>("draft_action", { action });
+    const draft = mockState.draft;
+    switch (action.type) {
+      case "collect":
+        draft.active = action.enabled;
+        break;
+      case "edit":
+      case "move":
+      case "remove": {
+        const i = draft.segments.findIndex((segment) => segment.id === action.id);
+        if (i < 0) throw new Error("这段口述已移除");
+        if (action.type === "edit") draft.segments[i].text = action.text;
+        else if (action.type === "remove") draft.segments.splice(i, 1);
+        else {
+          const dest = i + action.offset;
+          if (dest >= 0 && dest < draft.segments.length) {
+            draft.segments.splice(dest, 0, ...draft.segments.splice(i, 1));
+          }
+        }
+        draft.result = "";
+        draft.armed = false;
+        break;
+      }
+      case "compose":
+        throw new Error("预览模式无法调用模型，可使用直接拼接");
+      case "join":
+        draft.result = draft.segments.map((segment) => segment.text).join("\n");
+        draft.armed = false;
+        break;
+      case "arm":
+      case "save_result":
+        draft.result = action.text;
+        draft.armed = action.type === "arm";
+        break;
+      case "cancel":
+        draft.busy = false;
+        draft.armed = false;
+        break;
+      case "clear":
+        draft.segments = [];
+        draft.result = "";
+        draft.armed = false;
+        draft.active = false;
+        break;
+    }
+    draft.revision++;
+    return structuredClone(draft);
+  },
+
   async getHistory(query: HistoryQuery): Promise<HistoryPage> {
     if (isTauriRuntime()) {
       return invoke<HistoryPage>("get_history", { query });
@@ -1401,6 +1495,7 @@ export const api = {
       provider ?? mockState.config.asr.active_provider;
     const entry: HistoryEntry = {
       id: `mock-recovered-${Date.now()}`,
+      delivery: "copied",
       timestamp: new Date().toISOString(),
       target_app: target.target_app,
       audio_duration_ms: target.audio_duration_ms,
@@ -1549,12 +1644,12 @@ export const api = {
       new URLSearchParams(window.location.search).get("mockUpdate") === "1"
     ) {
       return {
-        version: "0.2.2",
+        version: "0.2.6",
         current_version: APP_VERSION,
         notes: "将通过新版官方安装程序静默完成升级并自动重启。",
         staged_at: new Date().toISOString(),
         staged_exe_path:
-          "C:\\Users\\demo\\AppData\\Local\\ToSay\\pending-update\\ToSay_0.2.2_x64-setup.exe",
+          "C:\\Users\\demo\\AppData\\Local\\ToSay\\pending-update\\ToSay_0.2.6_x64-setup.exe",
         is_installer: true,
       };
     }
@@ -1609,13 +1704,14 @@ export const api = {
       return invoke<UserStats>("recalculate_costs");
     }
     await new Promise((r) => setTimeout(r, 260));
-    mockState.stats.pricing_ledger_version = 1;
+    mockState.stats.pricing_ledger_version = 2;
     return structuredClone(mockState.stats);
   },
 
   async subscribeEvents(handlers: {
     onStatusChanged?: (status: DaemonStatus) => void;
     onHistoryAdded?: (result: RetryFailedResult) => void;
+    onDraftChanged?: (draft: DictationDraft) => void;
     onStatsUpdated?: (stats: UserStats) => void;
     onCorrectionsUpdated?: (rules: CorrectionRule[]) => void;
     onSuppressedCorrectionsUpdated?: (items: SuppressedCorrection[]) => void;
@@ -1636,6 +1732,14 @@ export const api = {
       const cb = handlers.onStatusChanged;
       unlisteners.push(
         await listen<DaemonStatus>(TAURI_EVENTS.STATUS_CHANGED, (e) =>
+          cb(e.payload)
+        )
+      );
+    }
+    if (handlers.onDraftChanged) {
+      const cb = handlers.onDraftChanged;
+      unlisteners.push(
+        await listen<DictationDraft>(TAURI_EVENTS.DRAFT_CHANGED, (e) =>
           cb(e.payload)
         )
       );

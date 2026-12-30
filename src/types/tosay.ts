@@ -1,6 +1,6 @@
 // Shared TypeScript contract strictly mirroring `src-tauri/src/models.rs` and `src-tauri/src/ui_app.rs`.
 
-export const APP_VERSION = "0.2.1";
+export const APP_VERSION = "0.2.5";
 
 export type TriggerMode = "single_or_long" | "hold" | "toggle";
 
@@ -161,6 +161,7 @@ export interface LlmConfig {
   timeout_ms: number;
   /** SSE stream idle stall timeout in ms (default `30000`). */
   idle_timeout_ms: number;
+  first_text_timeout_ms?: number;
   min_chars: number;
 }
 
@@ -185,6 +186,15 @@ export interface PricingConfig {
   llm_output_per_1m_cny: Record<string, number>;
 }
 
+export interface AppInputPreference {
+  polish: boolean | null;
+  copy_only: boolean;
+  disable_learning: boolean;
+  prompt: string;
+  vocabulary: string[];
+  model: string;
+}
+
 export interface AppConfig {
   version: string;
   general: GeneralConfig;
@@ -198,6 +208,7 @@ export interface AppConfig {
   injection: InjectionConfig;
   history: HistoryConfig;
   pricing: PricingConfig;
+  app_preferences?: Record<string, AppInputPreference>;
 }
 
 // ---------------------------------------------------------------------------
@@ -211,13 +222,38 @@ export interface LlmUsage {
   reasoning: number;
 }
 
+export interface DictationDraft {
+  revision: number;
+  active: boolean;
+  busy: boolean;
+  armed: boolean;
+  segments: { id: string; raw_text: string; text: string }[];
+  result: string;
+  error?: string | null;
+}
+
+export type DraftAction =
+  | { type: "collect"; enabled: boolean }
+  | { type: "edit"; id: string; text: string }
+  | { type: "move"; id: string; offset: number }
+  | { type: "remove"; id: string }
+  | { type: "compose" }
+  | { type: "join" }
+  | { type: "cancel" }
+  | { type: "save_result"; text: string }
+  | { type: "arm"; text: string }
+  | { type: "clear" };
+
 export interface HistoryEntry {
+  composed?: boolean;
+  delivery?: "pasted" | "copied" | "failed" | "draft" | null;
   id: string;
   timestamp: string;
   target_app: string;
   audio_duration_ms: number;
   asr_provider: AsrProviderKind;
   asr_model: string;
+  asr_usage?: { input_tokens: number; output_tokens: number } | null;
   asr_latency_ms: number;
   raw_text: string;
   polished: boolean;
@@ -292,6 +328,7 @@ export interface ModelStat {
   cached_tokens: number;
   output_tokens: number;
   reasoning_tokens: number;
+  missing_asr_usage?: number;
   estimated_cost_cny: number;
 }
 
@@ -324,16 +361,17 @@ export interface UserStats {
   pricing_ledger_version: number;
 }
 
-export interface AsrPriceRule {
+export type AsrPriceRule = {
   model: string;
   provider_label: string;
   effective_from: string;
   effective_until: string | null;
-  cny_per_hour: number;
-  cny_per_second: number;
   promo_note: string | null;
   source_note: string;
-}
+} & (
+  | { cny_per_hour: number; cny_per_second: number }
+  | { input_per_1m_cny: number; output_per_1m_cny: number }
+);
 
 export interface LlmPriceRule {
   model: string;
@@ -479,6 +517,7 @@ export interface LearningAppliedEvent {
 export const TAURI_EVENTS = {
   STATUS_CHANGED: "tosay://status-changed",
   HISTORY_ADDED: "tosay://history-added",
+  DRAFT_CHANGED: "tosay://draft-changed",
   STATS_UPDATED: "tosay://stats-updated",
   CORRECTIONS_UPDATED: "tosay://corrections-updated",
   SUPPRESSED_CORRECTIONS_UPDATED: "tosay://suppressed-corrections-updated",
@@ -587,6 +626,10 @@ export interface TauriCommands {
   undo_learning: (args: { batchId: string }) => Promise<boolean>;
   get_stats: () => Promise<UserStats>;
   get_history: (args: { query: HistoryQuery }) => Promise<HistoryPage>;
+  get_inbox: () => Promise<HistoryEntry[]>;
+  resolve_inbox: (args: { ids: string[] }) => Promise<void>;
+  get_draft: () => Promise<DictationDraft>;
+  draft_action: (args: { action: DraftAction }) => Promise<DictationDraft>;
   delete_history_entry: (args: { id: string }) => Promise<boolean>;
   get_failed_recordings: () => Promise<FailedRecording[]>;
   get_failed_recording_audio: (args: { id: string }) => Promise<string>;

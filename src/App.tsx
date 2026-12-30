@@ -5,6 +5,8 @@ import type {
   AsrProviderKind,
   CorrectionRule,
   DaemonStatus,
+  DictationDraft,
+  DraftAction,
   FailedRecording,
   LearningAppliedEvent,
   PendingUpdateInfo,
@@ -24,6 +26,7 @@ import {
   type ToastMessage,
 } from "./components/NotionControls";
 import { OverviewPage } from "./pages/OverviewPage";
+import { ComposePage } from "./pages/ComposePage";
 import { HistoryPage } from "./pages/HistoryPage";
 import { PromptVocabPage } from "./pages/PromptVocabPage";
 import { EnginesPage } from "./pages/EnginesPage";
@@ -32,6 +35,7 @@ import { SettingsPage } from "./pages/SettingsPage";
 const VALID_PAGES: PageId[] = [
   "overview",
   "history",
+  "compose",
   "prompt",
   "engines",
   "settings",
@@ -139,6 +143,11 @@ export function App() {
   const [loading, setLoading] = useState(true);
 
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
+  const [inboxCount, setInboxCount] = useState(0);
+  const [historyOpen, setHistoryOpen] = useState(0);
+  const [draft, setDraft] = useState<DictationDraft | null>(null);
+  const [draftError, setDraftError] = useState("");
+  const viewingHistory = activePage === "history";
   const [promptRefreshToken, setPromptRefreshToken] = useState(0);
   const [liveCorrections, setLiveCorrections] = useState<CorrectionRule[] | null>(
     null
@@ -206,6 +215,34 @@ export function App() {
     },
     []
   );
+
+  const receiveDraft = useCallback((next: DictationDraft) => {
+    setDraft((prev) => !prev || next.revision > prev.revision ? next : prev);
+    setDraftError("");
+  }, []);
+
+  const refreshDraft = useCallback(() => {
+    void api.getDraft().then(receiveDraft, (err) => setDraftError(String(err)));
+  }, [receiveDraft]);
+
+  const handleDraftAction = useCallback(async (action: DraftAction) => {
+    try {
+      receiveDraft(await api.draftAction(action));
+    } catch (err) {
+      notify("error", String(err));
+      throw err;
+    }
+  }, [notify, receiveDraft]);
+
+  useEffect(() => {
+    // HistoryPage already reads the inbox and reports the count while mounted.
+    if (viewingHistory) return;
+    let active = true;
+    void api.getInbox().then((items) => {
+      if (active) setInboxCount(items.length);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [viewingHistory, historyRefreshToken]);
 
   const loadCoreData = useCallback(async () => {
     try {
@@ -353,6 +390,8 @@ export function App() {
       if (now - lastFocusCheckAtRef.current < 3000) return;
       lastFocusCheckAtRef.current = now;
       void checkUpdate("focus");
+      refreshDraft();
+      setHistoryRefreshToken((n) => n + 1);
       void api.getFailedRecordings().then(setFailedRecordings).catch(() => {});
     };
 
@@ -368,7 +407,7 @@ export function App() {
       window.removeEventListener("focus", triggerFocusRecheck);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [checkUpdate]);
+  }, [checkUpdate, refreshDraft]);
 
   // Live Tauri event bridge from daemon Named Pipe
   useEffect(() => {
@@ -380,9 +419,12 @@ export function App() {
         onStatusChanged: (nextStatus) => {
           if (!disposed) setStatus(nextStatus);
         },
-        onHistoryAdded: ({ pasted }) => {
+        onDraftChanged: (next) => {
+          if (!disposed) receiveDraft(next);
+        },
+        onHistoryAdded: ({ entry, pasted }) => {
           if (disposed) return;
-          if (pasted) setShowFirstTry(false);
+          if (pasted && entry.delivery !== "draft") setShowFirstTry(false);
           setHistoryRefreshToken((n) => n + 1);
         },
         onStatsUpdated: (nextStats) => {
@@ -489,16 +531,23 @@ export function App() {
       })
       .then((fn) => {
         if (disposed) fn();
-        else unlisten = fn;
+        else {
+          unlisten = fn;
+          refreshDraft();
+        }
       });
 
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, [notify, notifyNewUpdate, dismissToast]);
+  }, [notify, notifyNewUpdate, dismissToast, receiveDraft, refreshDraft]);
 
   const handleSelectPage = (page: PageId) => {
+    if (page === "history" && viewingHistory && inboxCount > 0) {
+      setHistoryOpen((n) => n + 1);
+    }
+    if (page === "compose") refreshDraft();
     setActivePage(page);
     if (mainScrollRef.current) {
       mainScrollRef.current.scrollTop = 0;
@@ -539,7 +588,9 @@ export function App() {
         setHistoryRefreshToken((n) => n + 1);
         notify(
           "success",
-          res.pasted
+          res.entry.delivery === "draft"
+            ? "已加入多段合稿"
+            : res.pasted
             ? "已发送粘贴指令并写入历史"
             : "重新识别成功，结果已复制到剪贴板并写入历史",
           {
@@ -640,6 +691,9 @@ export function App() {
         primaryHotkey={config?.hotkey.primary ?? "Ctrl+Space"}
         isPreviewMock={previewMock}
         failedCount={failedRecordings.length}
+        inboxCount={inboxCount}
+        collecting={draft?.active ?? false}
+        segmentCount={draft?.segments.length ?? 0}
         pendingUpdate={pendingUpdate}
         applyingUpdate={applyingUpdate}
         onApplyUpdate={handleApplyUpdate}
@@ -668,8 +722,25 @@ export function App() {
                   onTogglePolish={handleTogglePolish}
                 />
               )}
+              {activePage === "compose" && (
+                draft ? (
+                  <ComposePage
+                    draft={draft}
+                    onAction={handleDraftAction}
+                    onNotify={notify}
+                    hotkey={config.hotkey.primary}
+                  />
+                ) : (
+                  <div className="py-24 text-center text-[14px] text-notion-muted">
+                    {draftError ? `加载合稿失败：${draftError}` : "正在加载合稿…"}
+                  </div>
+                )
+              )}
               {activePage === "history" && (
                 <HistoryPage
+                  key={historyOpen}
+                  initialInbox={inboxCount > 0}
+                  onInboxCount={setInboxCount}
                   refreshToken={historyRefreshToken}
                   failedRecordings={failedRecordings}
                   retryingFailedId={retryingFailedId}
@@ -703,6 +774,7 @@ export function App() {
               )}
               {activePage === "settings" && (
                 <SettingsPage
+                  stats={stats}
                   config={config}
                   appInfo={appInfo}
                   pendingUpdate={pendingUpdate}

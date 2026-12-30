@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Single source of truth for ToSay runtime version (must match Cargo.toml, package.json, tauri.conf.json).
-pub const APP_VERSION: &str = "0.2.1";
+pub const APP_VERSION: &str = "0.2.5";
 
 /// Embedded Win32 `.rc` icon resource IDs (compiled in `build.rs`).
 pub const ICON_RES_APP: u16 = 32512;
@@ -464,7 +464,9 @@ pub struct LlmConfig {
     pub reasoning_effort: Option<String>,
     /// Total request timeout in ms (`0` = unlimited total duration for SSE streaming deslop).
     pub timeout_ms: u64,
-    /// SSE stream idle stall timeout in ms (cancels only when zero bytes arrive for this duration; default 30_000).
+    /// Maximum wait for the first visible text in ms (0 disables this limit).
+    pub first_text_timeout_ms: u64,
+    /// SSE timeout in ms without token progress (default 30_000). Heartbeats do not reset it.
     pub idle_timeout_ms: u64,
     pub min_chars: usize,
 }
@@ -481,6 +483,7 @@ impl Default for LlmConfig {
             max_tokens: 2048,
             reasoning_effort: Some("none".to_string()),
             timeout_ms: 0,
+            first_text_timeout_ms: 3_000,
             idle_timeout_ms: 30_000,
             min_chars: 4,
         }
@@ -499,6 +502,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("timeout_ms", &self.timeout_ms)
+            .field("first_text_timeout_ms", &self.first_text_timeout_ms)
             .field("idle_timeout_ms", &self.idle_timeout_ms)
             .field("min_chars", &self.min_chars)
             .finish()
@@ -847,6 +851,17 @@ impl PricingConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppInputPreference {
+    pub polish: Option<bool>,
+    pub copy_only: bool,
+    pub disable_learning: bool,
+    pub prompt: String,
+    pub vocabulary: Vec<String>,
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -862,6 +877,8 @@ pub struct AppConfig {
     pub injection: InjectionConfig,
     pub history: HistoryConfig,
     pub pricing: PricingConfig,
+    #[serde(default)]
+    pub app_preferences: BTreeMap<String, AppInputPreference>,
 }
 
 impl Default for AppConfig {
@@ -879,6 +896,7 @@ impl Default for AppConfig {
             injection: InjectionConfig::default(),
             history: HistoryConfig::default(),
             pricing: PricingConfig::default(),
+            app_preferences: BTreeMap::new(),
         }
     }
 }
@@ -1142,6 +1160,12 @@ fn is_local_asr_url(url: &str) -> bool {
 // History (`history.jsonl`)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AsrUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LlmUsage {
@@ -1151,14 +1175,65 @@ pub struct LlmUsage {
     pub reasoning: u64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryDelivery {
+    Pasted,
+    Copied,
+    Failed,
+    Draft,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DraftSegment {
+    pub id: String,
+    pub raw_text: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DictationDraft {
+    pub revision: u64,
+    pub active: bool,
+    pub busy: bool,
+    pub armed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_attempt: Option<String>,
+    pub segments: Vec<DraftSegment>,
+    pub result: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DraftAction {
+    Collect { enabled: bool },
+    Edit { id: String, text: String },
+    Move { id: String, offset: i32 },
+    Remove { id: String },
+    Compose,
+    Join,
+    Cancel,
+    SaveResult { text: String },
+    Arm { text: String },
+    Clear,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HistoryEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<HistoryDelivery>,
+    #[serde(default)]
+    pub composed: bool,
     pub id: String,
     pub timestamp: String,
     pub target_app: String,
     pub audio_duration_ms: u64,
     pub asr_provider: AsrProviderKind,
     pub asr_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_usage: Option<AsrUsage>,
     pub asr_latency_ms: u64,
     pub raw_text: String,
     pub polished: bool,
@@ -1251,10 +1326,26 @@ pub struct ModelStat {
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
+    pub missing_asr_usage: u64,
     pub estimated_cost_cny: f64,
 }
 
 impl ModelStat {
+    pub fn record_asr_cost(&mut self, entry: &HistoryEntry) -> f64 {
+        if let Some(usage) = entry.asr_usage {
+            self.input_tokens += usage.input_tokens;
+            self.output_tokens += usage.output_tokens;
+        }
+        let Some(cost) = crate::pricing::resolve_asr_cost_cny(
+            &entry.asr_model, entry.audio_duration_ms, &entry.timestamp, entry.asr_usage.as_ref(),
+        ) else {
+            self.missing_asr_usage += 1;
+            return 0.0;
+        };
+        self.estimated_cost_cny += cost;
+        cost
+    }
+
     pub fn avg_latency_ms(&self) -> u64 {
         self.total_latency_ms.checked_div(self.calls).unwrap_or(0)
     }
@@ -1332,7 +1423,8 @@ impl UserStats {
     pub fn record_entry(&mut self, entry: &HistoryEntry, pasted: bool, _pricing: &PricingConfig) {
         let char_count = if pasted { entry.final_text.chars().count() as u64 } else { 0 };
         self.total_chars = self.total_chars.saturating_add(char_count);
-        self.total_recordings = self.total_recordings.saturating_add(1);
+        let recordings = u64::from(!entry.composed);
+        self.total_recordings = self.total_recordings.saturating_add(recordings);
         self.total_audio_duration_ms = self
             .total_audio_duration_ms
             .saturating_add(entry.audio_duration_ms);
@@ -1348,7 +1440,7 @@ impl UserStats {
             audio_duration_ms: 0,
         });
         daily_entry.chars = daily_entry.chars.saturating_add(char_count);
-        daily_entry.recordings = daily_entry.recordings.saturating_add(1);
+        daily_entry.recordings = daily_entry.recordings.saturating_add(recordings);
         daily_entry.audio_duration_ms = daily_entry
             .audio_duration_ms
             .saturating_add(entry.audio_duration_ms);
@@ -1372,26 +1464,22 @@ impl UserStats {
             app_entry.recordings = app_entry.recordings.saturating_add(1);
         }
 
-        // Update ASR model stat using time-versioned official pricing ledger
-        let asr_provider_str = entry.asr_provider.as_str().to_string();
-        let asr_key = format!("asr:{}:{}", asr_provider_str, entry.asr_model);
-        let asr_cost = crate::pricing::resolve_asr_cost_cny(
-            &entry.asr_model,
-            entry.audio_duration_ms,
-            &entry.timestamp,
-        );
-        let asr_stat = self.by_model.entry(asr_key).or_insert_with(|| ModelStat {
-            provider: asr_provider_str,
-            model: entry.asr_model.clone(),
-            kind: "asr".to_string(),
-            ..Default::default()
-        });
-        asr_stat.push_latency(entry.asr_latency_ms);
-        asr_stat.audio_duration_ms = asr_stat
-            .audio_duration_ms
-            .saturating_add(entry.audio_duration_ms);
-        asr_stat.estimated_cost_cny += asr_cost;
-        self.total_estimated_cost_cny += asr_cost;
+        if !entry.composed {
+            // Update ASR model stat using time-versioned official pricing ledger
+            let asr_provider_str = entry.asr_provider.as_str().to_string();
+            let asr_key = format!("asr:{}:{}", asr_provider_str, entry.asr_model);
+            let asr_stat = self.by_model.entry(asr_key).or_insert_with(|| ModelStat {
+                provider: asr_provider_str,
+                model: entry.asr_model.clone(),
+                kind: "asr".to_string(),
+                ..Default::default()
+            });
+            asr_stat.push_latency(entry.asr_latency_ms);
+            asr_stat.audio_duration_ms = asr_stat
+                .audio_duration_ms
+                .saturating_add(entry.audio_duration_ms);
+            self.total_estimated_cost_cny += asr_stat.record_asr_cost(entry);
+        }
 
         // Update LLM model stat if LLM ran (with Beijing Time peak/off-peak pricing)
         if let (Some(llm_provider), Some(llm_model)) = (&entry.llm_provider, &entry.llm_model) {
@@ -1876,6 +1964,8 @@ pub struct AsrResult {
     pub latency_ms: u64,
     pub provider: AsrProviderKind,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AsrUsage>,
     /// Original primary provider when this result was recovered via automatic failover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_from: Option<AsrProviderKind>,
@@ -1898,6 +1988,8 @@ pub enum InjectOutcome {
     Pasted,
     CopiedElevatedFallback,
     SkippedEmpty,
+    Failed,
+    Draft,
 }
 
 #[cfg(test)]
@@ -1907,7 +1999,7 @@ mod tests {
     #[test]
     fn version_constant_matches_cargo_pkg() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "0.2.1");
+        assert_eq!(APP_VERSION, "0.2.5");
     }
 
     #[test]
@@ -2138,12 +2230,15 @@ mod tests {
         let mut stats = UserStats::default();
 
         let e1 = HistoryEntry {
+            delivery: None,
+            composed: false,
             id: "1".into(),
             timestamp: "2026-12-10T10:00:00+08:00".into(),
             target_app: "WindowsTerminal.exe".into(),
             audio_duration_ms: 4_000,
             asr_provider: AsrProviderKind::AliyunRealtime,
             asr_model: "qwen3-asr-flash-realtime".into(),
+            asr_usage: None,
             asr_latency_ms: 380,
             raw_text: "呃这个代码怎么跑不动了".into(),
             polished: true,

@@ -4,6 +4,7 @@ use crate::models::{InjectOutcome, InjectionConfig};
 #[derive(Debug, Clone, Default)]
 pub struct TargetWindowInfo {
     pub hwnd: isize,
+    pub focus_hwnd: isize,
     pub pid: u32,
     /// Lowercase process executable basename (e.g. `windowsterminal.exe`, `weixin.exe`, `antigravity.exe`).
     pub process_name: String,
@@ -49,7 +50,7 @@ mod platform {
     use super::*;
     use std::ffi::c_void;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, HANDLE, HGLOBAL,
@@ -75,7 +76,9 @@ mod platform {
         KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL,
         VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
 
     const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
     const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
@@ -141,6 +144,23 @@ mod platform {
         query_token_integrity_rid(token).unwrap_or(SECURITY_MANDATORY_MEDIUM_RID)
     }
 
+    unsafe fn focused_hwnd() -> isize {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut info).is_ok() {
+            info.hwndFocus.0 as isize
+        } else {
+            0
+        }
+    }
+
+    unsafe fn target_has_focus(target: &TargetWindowInfo) -> bool {
+        target.can_paste_to(GetForegroundWindow().0 as isize)
+            && (target.focus_hwnd == 0 || target.focus_hwnd == focused_hwnd())
+    }
+
     /// Captures the currently active foreground window, executable basename, and UIPI status.
     pub fn capture_foreground_window() -> TargetWindowInfo {
         unsafe {
@@ -149,11 +169,13 @@ mod platform {
                 return TargetWindowInfo::default();
             }
 
+            let focus_hwnd = focused_hwnd();
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == 0 {
                 return TargetWindowInfo {
                     hwnd: hwnd.0 as isize,
+                    focus_hwnd,
                     ..Default::default()
                 };
             }
@@ -171,6 +193,7 @@ mod platform {
                         pid != self_pid && err == ERROR_ACCESS_DENIED && self_rid < SECURITY_MANDATORY_HIGH_RID;
                     return TargetWindowInfo {
                         hwnd: hwnd.0 as isize,
+                        focus_hwnd,
                         pid,
                         process_name: String::new(),
                         is_uipi_blocked: blocked,
@@ -214,6 +237,7 @@ mod platform {
 
             TargetWindowInfo {
                 hwnd: hwnd.0 as isize,
+                focus_hwnd,
                 pid,
                 process_name,
                 is_uipi_blocked,
@@ -267,6 +291,10 @@ mod platform {
 
     /// Writes UTF-16 Unicode text (`CF_UNICODETEXT`) to the Windows clipboard with contention retries.
     pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+        write_clipboard_if_current(text, None)
+    }
+
+    fn write_clipboard_if_current(text: &str, expected_seq: Option<u32>) -> Result<(), String> {
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         wide.push(0);
         let byte_len = wide.len() * std::mem::size_of::<u16>();
@@ -277,6 +305,10 @@ mod platform {
             }
 
             let res = (|| -> Result<(), String> {
+                // Compare after OpenClipboard so another copy cannot race the restore.
+                if expected_seq.is_some_and(|seq| seq != GetClipboardSequenceNumber()) {
+                    return Ok(());
+                }
                 EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
                 let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)
                     .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
@@ -318,9 +350,8 @@ mod platform {
         }
     }
 
-    /// Cleanly releases any currently pressed modifier keys and sends `Ctrl+V` via `SendInput`.
-    unsafe fn send_ctrl_v_clean(target: &TargetWindowInfo) -> Result<(), String> {
-        let modifiers = [
+    fn modifiers_pressed() -> bool {
+        [
             VK_LSHIFT,
             VK_RSHIFT,
             VK_LMENU,
@@ -329,30 +360,20 @@ mod platform {
             VK_RWIN,
             VK_LCONTROL,
             VK_RCONTROL,
-        ];
+        ]
+        .iter()
+        .any(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) < 0 })
+    }
 
-        let mut releases: Vec<INPUT> = Vec::new();
-        for vk in modifiers {
-            if (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 {
-                releases.push(key_input(vk, true));
-            }
-        }
-        if !releases.is_empty() {
-            if !target.can_paste_to(GetForegroundWindow().0 as isize) {
-                return Err("Foreground window changed before modifier release".into());
-            }
-            let _ = SendInput(&releases, std::mem::size_of::<INPUT>() as i32);
-            thread::sleep(Duration::from_millis(8));
-        }
-
+    unsafe fn send_ctrl_v_clean(target: &TargetWindowInfo, seq: u32) -> Result<(), String> {
         let paste_seq = [
             key_input(VK_LCONTROL, false),
             key_input(VK_V, false),
             key_input(VK_V, true),
             key_input(VK_LCONTROL, true),
         ];
-        if !target.can_paste_to(GetForegroundWindow().0 as isize) {
-            return Err("Foreground window changed before paste".into());
+        if !target_has_focus(target) || modifiers_pressed() || GetClipboardSequenceNumber() != seq {
+            return Err("Focus, modifiers or clipboard changed before paste".into());
         }
         let sent = SendInput(&paste_seq, std::mem::size_of::<INPUT>() as i32);
         if sent != paste_seq.len() as u32 {
@@ -384,10 +405,15 @@ mod platform {
             });
         }
 
-        if !target.can_paste_to(unsafe { GetForegroundWindow().0 as isize }) {
+        // Do not synthesize key-up events for a held recording or cancel shortcut.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while modifiers_pressed() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if modifiers_pressed() || !unsafe { target_has_focus(&target) } {
             write_clipboard_text(text)?;
             tracing::info!(
-                "Target window ({}) unavailable or UIPI-blocked; copied to clipboard",
+                "Auto-paste unavailable for {}; copied to clipboard",
                 target.process_name
             );
             return Ok(InjectResult {
@@ -410,7 +436,7 @@ mod platform {
         thread::sleep(Duration::from_millis(12));
 
         unsafe {
-            if let Err(err) = send_ctrl_v_clean(&target) {
+            if let Err(err) = send_ctrl_v_clean(&target, seq_after_write) {
                 tracing::warn!("Auto-paste skipped or failed ({err}); keeping text in clipboard");
                 return Ok(InjectResult {
                     outcome: InjectOutcome::CopiedElevatedFallback,
@@ -420,23 +446,14 @@ mod platform {
             }
         }
 
+        // Hold the FIFO slot until the target has had time to consume Ctrl+V,
+        // including when there is no clipboard text to restore.
+        let delay_ms = config.clipboard_restore_delay_ms.clamp(50, 3_000);
+        thread::sleep(Duration::from_millis(delay_ms));
         if let Some(original) = backup_text {
-            let delay_ms = config.clipboard_restore_delay_ms.clamp(50, 3_000);
-            let _ = thread::Builder::new()
-                .name("tosay-clip-restore".to_string())
-                .spawn(move || {
-                    thread::sleep(Duration::from_millis(delay_ms));
-                    let current_seq = unsafe { GetClipboardSequenceNumber() };
-                    if current_seq == seq_after_write {
-                        if let Err(err) = write_clipboard_text(&original) {
-                            tracing::debug!("Clipboard restore skipped: {err}");
-                        }
-                    } else {
-                        tracing::debug!(
-                            "Clipboard changed externally ({seq_after_write} -> {current_seq}); skipping restore"
-                        );
-                    }
-                });
+            if let Err(err) = write_clipboard_if_current(&original, Some(seq_after_write)) {
+                tracing::debug!("Clipboard restore skipped: {err}");
+            }
         }
 
         Ok(InjectResult {

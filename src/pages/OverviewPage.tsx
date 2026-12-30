@@ -987,9 +987,8 @@ function ModelPerfRow({
         {p95Ms}ms
       </td>
       <td className="py-3 px-3 text-[12px] font-mono tabular-nums text-notion-muted">
-        {isAsr ? (
-          <span>音频 {formatDurationCompact(stat.audio_duration_ms)}</span>
-        ) : (
+        {isAsr && <div>音频 {formatDurationCompact(stat.audio_duration_ms)}</div>}
+        {(!isAsr || stat.input_tokens > 0 || stat.output_tokens > 0) && (
           <div className="flex flex-wrap gap-x-2.5 gap-y-0.5">
             <span>入 {formatTokensCompact(stat.input_tokens)}</span>
             {stat.cached_tokens > 0 && (
@@ -1003,10 +1002,17 @@ function ModelPerfRow({
             )}
           </div>
         )}
+        {!!stat.missing_asr_usage && (
+          <div className="text-notion-amber">{stat.missing_asr_usage} 次未返回用量</div>
+        )}
       </td>
       <td className="py-3 px-4 text-right font-mono tabular-nums">
-        <div className="text-notion-ink font-medium">{cost.cny}</div>
-        <div className="text-[11px] text-notion-subtle">{cost.usd}</div>
+        {stat.missing_asr_usage && stat.missing_asr_usage === stat.calls ? "未计入" : (
+          <>
+            <div className="text-notion-ink font-medium">{cost.cny}</div>
+            <div className="text-[11px] text-notion-subtle">{cost.usd}</div>
+          </>
+        )}
       </td>
     </tr>
   );

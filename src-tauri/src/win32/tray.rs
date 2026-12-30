@@ -23,6 +23,8 @@ pub enum TrayCommand {
     RetryLatestFailed,
     RetryLatestFailedWith(AsrProviderKind),
     DiscardLatestFailed,
+    ToggleDraft,
+    CopyInbox,
     CopyLastResult,
     CopyLastRaw,
     TogglePolish,
@@ -44,6 +46,7 @@ pub struct TraySnapshot {
     pub today_chars: u64,
     pub today_recordings: u64,
     pub active_asr_provider: AsrProviderKind,
+    pub collecting: bool,
     pub polish_enabled: bool,
     pub auto_learn_enabled: bool,
     pub soft_voice_boost: bool,
@@ -62,6 +65,7 @@ impl Default for TraySnapshot {
             today_chars: 0,
             today_recordings: 0,
             active_asr_provider: AsrProviderKind::AliyunRealtime,
+            collecting: false,
             polish_enabled: true,
             auto_learn_enabled: true,
             soft_voice_boost: true,
@@ -207,6 +211,8 @@ mod platform {
     const CMD_RETRY_FAILED_ALIYUN_BATCH: u32 = 1014;
     const CMD_RETRY_FAILED_DEEPSEEK: u32 = 1015;
     const CMD_RETRY_FAILED_OPENAI: u32 = 1016;
+    const CMD_TOGGLE_DRAFT: u32 = 1017;
+    const CMD_COPY_INBOX: u32 = 1018;
     const CMD_TOGGLE_SOUNDS: u32 = 1020;
     const CMD_TOGGLE_AUTOSTART: u32 = 1021;
     const CMD_OPEN_DATA_DIR: u32 = 1022;
@@ -655,6 +661,20 @@ mod platform {
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
+        let draft_w = to_wide_null(if snap.collecting { "暂停合稿" } else { "开始合稿" });
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            CMD_TOGGLE_DRAFT as usize,
+            PCWSTR(draft_w.as_ptr()),
+        );
+        let inbox_w = to_wide_null("复制全部未上屏");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            CMD_COPY_INBOX as usize,
+            PCWSTR(inbox_w.as_ptr()),
+        );
         let copy_res_w = to_wide_null("复制上次结果");
         let _ = AppendMenuW(
             hmenu,
@@ -771,6 +791,8 @@ mod platform {
                 Some(TrayCommand::RetryLatestFailedWith(AsrProviderKind::OpenaiCompat))
             }
             CMD_DISCARD_LATEST_FAILED => Some(TrayCommand::DiscardLatestFailed),
+            CMD_TOGGLE_DRAFT => Some(TrayCommand::ToggleDraft),
+            CMD_COPY_INBOX => Some(TrayCommand::CopyInbox),
             CMD_COPY_LAST_RESULT => Some(TrayCommand::CopyLastResult),
             CMD_COPY_LAST_RAW => Some(TrayCommand::CopyLastRaw),
             CMD_TOGGLE_POLISH => Some(TrayCommand::TogglePolish),
@@ -1144,6 +1166,7 @@ mod tests {
             today_chars: 1280,
             today_recordings: 24,
             active_asr_provider: AsrProviderKind::AliyunRealtime,
+            collecting: false,
             polish_enabled: true,
             auto_learn_enabled: true,
             soft_voice_boost: true,

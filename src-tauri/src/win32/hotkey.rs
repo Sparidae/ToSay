@@ -1,5 +1,5 @@
 use crate::models::{DaemonPhase, HotkeyConfig, TriggerMode};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -35,8 +35,14 @@ pub enum HotkeyAction {
     StartRecording { force_raw: bool },
     /// Stop recording and submit audio for transcription.
     StopRecording,
-    /// Cancel any active Recording / Transcribing / Polishing session.
+    /// Cancel the foreground recording or recognition.
     CancelSession,
+    /// Only cancel the transcription selected when the key was pressed.
+    CancelTranscription { session_id: u64 },
+    /// Stop polishing the indicated utterance, retaining its place in the queue.
+    UseRaw { session_id: u64 },
+    PasteDraft,
+    DisarmDraft,
 }
 
 // Virtual key constants (identical to Win32 VK_* values so tests run platform-independently).
@@ -467,7 +473,37 @@ pub struct CompiledHotkeys {
     pub hold_threshold_ms: u64,
 }
 
+pub fn can_use_shift_esc(config: &HotkeyConfig) -> bool {
+    CompiledHotkeys::from_config(config).can_use_shift_esc()
+}
+
+pub fn can_arm_draft(config: &HotkeyConfig) -> bool {
+    let keys = CompiledHotkeys::from_config(config);
+    let ctrl_alt = ModifierState {
+        lctrl: true,
+        rctrl: true,
+        lalt: true,
+        ralt: true,
+        ..Default::default()
+    };
+    ![keys.primary, keys.raw_asr].into_iter().flatten().any(|key| {
+        key.matches(VK_RETURN, ctrl_alt) || key.matches(VK_ESCAPE, ModifierState::default())
+    })
+}
+
 impl CompiledHotkeys {
+    fn can_use_shift_esc(&self) -> bool {
+        let shift = ModifierState {
+            lshift: true,
+            rshift: true,
+            ..Default::default()
+        };
+        ![self.primary, self.raw_asr, self.cancel]
+            .into_iter()
+            .flatten()
+            .any(|key| key.matches(VK_ESCAPE, shift))
+    }
+
     pub fn from_config(config: &HotkeyConfig) -> Self {
         let primary = parse_hotkey(&config.primary);
         let raw_asr = config
@@ -492,16 +528,9 @@ impl CompiledHotkeys {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MatchedSlot {
-    Primary,
-    RawAsr,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SwallowedKey {
     vk: u32,
-    slot: MatchedSlot,
+    held_mods: ModifierState,
     pressed_at: Instant,
     started_recording_on_down: bool,
 }
@@ -529,6 +558,11 @@ pub struct HotkeyStateMachine {
     compiled: CompiledHotkeys,
     mods: ModifierState,
     swallowed: Option<SwallowedKey>,
+    // Control key repeats must not act on the next utterance or replace a held record key.
+    control_vk: Option<u32>,
+    background_id: u64,
+    transcribing_id: u64,
+    draft_armed: bool,
     /// Optimistically tracks a recording we just asked the daemon to start,
     /// invalidated whenever `daemon_epoch` increments (session finished/cancelled/errored).
     optimistic_recording: bool,
@@ -541,6 +575,10 @@ impl HotkeyStateMachine {
             compiled: CompiledHotkeys::from_config(config),
             mods: ModifierState::default(),
             swallowed: None,
+            control_vk: None,
+            background_id: 0,
+            transcribing_id: 0,
+            draft_armed: false,
             optimistic_recording: false,
             optimistic_epoch: 0,
         }
@@ -560,6 +598,9 @@ impl HotkeyStateMachine {
     where
         F: Fn(u32) -> bool,
     {
+        if self.control_vk.is_some_and(|key| !is_vk_physically_down(key)) {
+            self.control_vk = None;
+        }
         if let Some(s) = self.swallowed {
             if !is_vk_physically_down(s.vk) {
                 self.swallowed = None;
@@ -574,7 +615,7 @@ impl HotkeyStateMachine {
         )
     }
 
-    fn match_record_hotkey(&self, vk: u32) -> Option<(MatchedSlot, bool, ParsedHotkey)> {
+    fn match_record_hotkey(&self, vk: u32) -> Option<(bool, ParsedHotkey)> {
         let primary_hit = self
             .compiled
             .primary
@@ -587,13 +628,13 @@ impl HotkeyStateMachine {
         match (primary_hit, raw_hit) {
             (Some(p), Some(r)) => {
                 if r.specificity() > p.specificity() {
-                    Some((MatchedSlot::RawAsr, true, r))
+                    Some((true, r))
                 } else {
-                    Some((MatchedSlot::Primary, false, p))
+                    Some((false, p))
                 }
             }
-            (Some(p), None) => Some((MatchedSlot::Primary, false, p)),
-            (None, Some(r)) => Some((MatchedSlot::RawAsr, true, r)),
+            (Some(p), None) => Some((false, p)),
+            (None, Some(r)) => Some((true, r)),
             (None, None) => None,
         }
     }
@@ -605,73 +646,106 @@ impl HotkeyStateMachine {
         daemon_phase: DaemonPhase,
         daemon_epoch: u64,
     ) -> KeyDecision {
-        // Swallow OS auto-repeat events of an already-swallowed trigger key without re-triggering.
-        if let Some(active) = self.swallowed {
-            if active.vk == vk {
-                return KeyDecision {
-                    swallow: true,
-                    action: None,
-                    needs_menu_mask: false,
-                };
-            }
+        if self.control_vk == Some(vk) || self.swallowed.is_some_and(|active| active.vk == vk) {
+            return KeyDecision {
+                swallow: true,
+                ..KeyDecision::PASS
+            };
         }
 
         self.mods.set_vk(vk, true);
-
-        // 1. Cancel hotkey (default Esc) ONLY when a session is actively running.
         let optimistic_active = self.optimistic_recording && self.optimistic_epoch == daemon_epoch;
-        let can_cancel = Self::is_cancellable_phase(daemon_phase) || optimistic_active;
-        if can_cancel {
-            if let Some(cancel_hk) = self.compiled.cancel {
-                if cancel_hk.matches(vk, self.mods) {
-                    self.optimistic_recording = false;
-                    self.swallowed = Some(SwallowedKey {
-                        vk,
-                        slot: MatchedSlot::Cancel,
-                        pressed_at: now,
-                        started_recording_on_down: false,
-                    });
-                    let needs_menu_mask =
-                        !TriggerKey::is_modifier_vk(vk) && cancel_hk.modifiers.uses_alt_or_win();
-                    return KeyDecision {
-                        swallow: true,
-                        action: Some(HotkeyAction::CancelSession),
-                        needs_menu_mask,
-                    };
-                }
+        let is_recording = daemon_phase == DaemonPhase::Recording || optimistic_active;
+        let record_key = self.match_record_hotkey(vk);
+        if self.draft_armed
+            && daemon_phase == DaemonPhase::Idle
+            && !optimistic_active
+            && record_key.is_none()
+            && self.control_vk.is_none()
+        {
+            let action = match vk {
+                VK_RETURN if self.mods.matches_mask(&ModifierMask {
+                    ctrl: Some(ModifierSide::Any),
+                    alt: Some(ModifierSide::Any),
+                    ..Default::default()
+                }) => Some(HotkeyAction::PasteDraft),
+                VK_ESCAPE if self.mods == ModifierState::default() => Some(HotkeyAction::DisarmDraft),
+                _ => None,
+            };
+            if action.is_some() {
+                self.control_vk = Some(vk);
+                return KeyDecision {
+                    swallow: true,
+                    action,
+                    needs_menu_mask: vk == VK_RETURN,
+                };
             }
         }
 
-        // 2. Primary / Raw-ASR hotkey.
-        if let Some((slot, force_raw, hk)) = self.match_record_hotkey(vk) {
+        // Only extra modifiers count here. Shift already held for Ctrl+Shift+Space
+        // must not turn a plain Esc into a request to skip an earlier polish.
+        let mut mods = self.mods;
+        if let Some(held) = self.swallowed.filter(|s| s.started_recording_on_down) {
+            mods.lctrl &= !held.held_mods.lctrl;
+            mods.rctrl &= !held.held_mods.rctrl;
+            mods.lalt &= !held.held_mods.lalt;
+            mods.ralt &= !held.held_mods.ralt;
+            mods.lshift &= !held.held_mods.lshift;
+            mods.rshift &= !held.held_mods.rshift;
+            mods.lwin &= !held.held_mods.lwin;
+            mods.rwin &= !held.held_mods.rwin;
+        }
+        let cancel = (Self::is_cancellable_phase(daemon_phase) || optimistic_active)
+            && self.compiled.cancel.is_some_and(|key| {
+                key.matches(vk, self.mods) || (record_key.is_none() && key.matches(vk, mods))
+            });
+        let skip = vk == VK_ESCAPE
+            && self.background_id != 0
+            && record_key.is_none()
+            && mods.matches_mask(&ModifierMask {
+                shift: Some(ModifierSide::Any),
+                ..Default::default()
+            })
+            && self.compiled.can_use_shift_esc();
+        if cancel || skip {
+            self.control_vk = Some(vk);
+            let action = if (!cancel || (!is_recording && daemon_phase == DaemonPhase::Polishing))
+                && self.background_id != 0
+            {
+                HotkeyAction::UseRaw {
+                    session_id: self.background_id,
+                }
+            } else if cancel
+                && !is_recording
+                && daemon_phase == DaemonPhase::Transcribing
+                && self.transcribing_id != 0
+            {
+                HotkeyAction::CancelTranscription {
+                    session_id: self.transcribing_id,
+                }
+            } else {
+                self.optimistic_recording = false;
+                if let Some(active) = &mut self.swallowed {
+                    active.started_recording_on_down = false;
+                }
+                HotkeyAction::CancelSession
+            };
+            return KeyDecision {
+                swallow: true,
+                action: Some(action),
+                needs_menu_mask: !TriggerKey::is_modifier_vk(vk)
+                    && (self.mods.lalt || self.mods.ralt || self.mods.lwin || self.mods.rwin),
+            };
+        }
+
+        if let Some((force_raw, hk)) = record_key {
             let needs_menu_mask = !TriggerKey::is_modifier_vk(vk) && hk.modifiers.uses_alt_or_win();
-            let is_recording = daemon_phase == DaemonPhase::Recording || optimistic_active;
-            let is_busy_processing = matches!(
-                daemon_phase,
-                DaemonPhase::Transcribing | DaemonPhase::Polishing | DaemonPhase::Injecting
-            );
-
-            if is_busy_processing {
-                // Swallow to prevent leaking Ctrl+Space to IME while transcribing/polishing.
-                self.swallowed = Some(SwallowedKey {
-                    vk,
-                    slot,
-                    pressed_at: now,
-                    started_recording_on_down: false,
-                });
-                return KeyDecision {
-                    swallow: true,
-                    action: None,
-                    needs_menu_mask,
-                };
-            }
-
             if is_recording {
                 // Pressing hotkey again while recording stops recording (SingleOrLong toggle or Toggle mode).
                 self.optimistic_recording = false;
                 self.swallowed = Some(SwallowedKey {
                     vk,
-                    slot,
+                    held_mods: self.mods,
                     pressed_at: now,
                     started_recording_on_down: false,
                 });
@@ -682,12 +756,12 @@ impl HotkeyStateMachine {
                 };
             }
 
-            // Idle or Error -> start recording immediately on keydown!
+            // Recognition, polishing and ordered output do not occupy the microphone.
             self.optimistic_recording = true;
             self.optimistic_epoch = daemon_epoch;
             self.swallowed = Some(SwallowedKey {
                 vk,
-                slot,
+                held_mods: self.mods,
                 pressed_at: now,
                 started_recording_on_down: true,
             });
@@ -710,6 +784,16 @@ impl HotkeyStateMachine {
     ) -> KeyDecision {
         // Always clear modifier state on keyup so modifiers never get stuck.
         self.mods.set_vk(vk, false);
+        if let Some(active) = &mut self.swallowed {
+            active.held_mods.set_vk(vk, false);
+        }
+        if self.control_vk == Some(vk) {
+            self.control_vk = None;
+            return KeyDecision {
+                swallow: true,
+                ..KeyDecision::PASS
+            };
+        }
 
         if let Some(active) = self.swallowed {
             if active.vk == vk {
@@ -719,10 +803,7 @@ impl HotkeyStateMachine {
                     self.optimistic_recording && self.optimistic_epoch == daemon_epoch;
                 let still_recording = daemon_phase == DaemonPhase::Recording || optimistic_active;
 
-                let action = if active.slot != MatchedSlot::Cancel
-                    && active.started_recording_on_down
-                    && still_recording
-                {
+                let action = if active.started_recording_on_down && still_recording {
                     match self.compiled.trigger_mode {
                         TriggerMode::Hold => {
                             self.optimistic_recording = false;
@@ -787,6 +868,9 @@ mod platform {
         machine: HotkeyStateMachine,
         phase_atomic: Arc<AtomicU8>,
         epoch_atomic: Arc<AtomicU64>,
+        background_id: Arc<AtomicU64>,
+        transcribing_id: Arc<AtomicU64>,
+        draft_armed: Arc<AtomicBool>,
         action_tx: mpsc::UnboundedSender<HotkeyAction>,
         pending_config: Arc<Mutex<Option<HotkeyConfig>>>,
     }
@@ -886,6 +970,9 @@ mod platform {
                 resync_stale_modifiers(rt.machine.modifiers_mut(), vk);
                 rt.machine
                     .clear_stale_swallowed_if(|sw_vk| sw_vk == vk || is_vk_down_async(sw_vk));
+                rt.machine.background_id = rt.background_id.load(Ordering::Acquire);
+                rt.machine.transcribing_id = rt.transcribing_id.load(Ordering::Acquire);
+                rt.machine.draft_armed = rt.draft_armed.load(Ordering::Acquire);
                 rt.machine.on_key_down(vk, now, phase, epoch)
             } else {
                 rt.machine.on_key_up(vk, now, phase, epoch)
@@ -935,6 +1022,9 @@ mod platform {
             initial_config: HotkeyConfig,
             phase_atomic: Arc<AtomicU8>,
             epoch_atomic: Arc<AtomicU64>,
+            background_id: Arc<AtomicU64>,
+            transcribing_id: Arc<AtomicU64>,
+            draft_armed: Arc<AtomicBool>,
             action_tx: mpsc::UnboundedSender<HotkeyAction>,
         ) -> Result<Self, String> {
             let pending_config: Arc<Mutex<Option<HotkeyConfig>>> = Arc::new(Mutex::new(None));
@@ -963,6 +1053,9 @@ mod platform {
                             machine: HotkeyStateMachine::new(&initial_config),
                             phase_atomic,
                             epoch_atomic,
+                            background_id,
+                            transcribing_id,
+                            draft_armed,
                             action_tx,
                             pending_config: pending_clone,
                         });
@@ -1069,6 +1162,9 @@ impl HotkeyEngine {
         _initial_config: HotkeyConfig,
         _phase_atomic: Arc<AtomicU8>,
         _epoch_atomic: Arc<AtomicU64>,
+        _background_id: Arc<AtomicU64>,
+        _transcribing_id: Arc<AtomicU64>,
+        _draft_armed: Arc<AtomicBool>,
         _action_tx: mpsc::UnboundedSender<HotkeyAction>,
     ) -> Result<Self, String> {
         Ok(Self)

@@ -11,6 +11,22 @@ pub enum OverlayAction {
     RetryFailedRecording { id: String },
 }
 
+#[derive(Debug, Clone)]
+pub enum PendingStage {
+    Transcribing(&'static str),
+    Polishing(Arc<AtomicUsize>),
+    Ready,
+    Injecting,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingCapsule {
+    pub id: u64,
+    pub started_at: Instant,
+    pub stage: PendingStage,
+    pub hint: String,
+}
+
 /// Visual states rendered by the pure Win32 layered capsule overlay.
 #[derive(Debug, Clone)]
 pub enum OverlayState {
@@ -173,6 +189,9 @@ mod platform {
 
     enum OverlayCommand {
         SetState(OverlayState),
+        SetPending(Vec<PendingCapsule>),
+        SetCancelKey(String),
+        SetDraft { collecting: bool, count: usize, armed: bool },
         UpdateConfig(OverlayConfig),
     }
 
@@ -180,6 +199,11 @@ mod platform {
         hwnd: HWND,
         config: OverlayConfig,
         state: OverlayState,
+        pending: Vec<PendingCapsule>,
+        cancel_key: String,
+        draft_count: Option<usize>,
+        draft_armed: bool,
+        raised_at: Option<Instant>,
         audio_level_bits: Arc<AtomicU32>,
         polish_tokens: Arc<AtomicUsize>,
         smoothed_bars: [f32; BAR_COUNT],
@@ -411,107 +435,89 @@ mod platform {
             )
         }
 
-        fn hide(&mut self) {
-            self.set_click_through(true);
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_ANIM);
-                let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-            self.state = OverlayState::Hidden;
-            self.anchor_cursor = None;
-            self.action_btn_rect = None;
-            self.set_hover_action(false);
-            self.is_mouse_tracking = false;
-            self.smoothed_bars = [0.0; BAR_COUNT];
+        fn has_foreground_task(&self) -> bool {
+            matches!(
+                self.state,
+                OverlayState::PreparingMic { .. }
+                    | OverlayState::Recording { .. }
+                    | OverlayState::Transcribing { .. }
+                    | OverlayState::Polishing { .. }
+            )
         }
 
         fn apply_state(&mut self, next: OverlayState) {
-            if !self.config.enabled {
-                self.hide();
-                return;
-            }
-
-            match next {
-                OverlayState::Hidden => {
-                    self.hide();
-                }
-                OverlayState::PreparingMic { .. }
-                | OverlayState::Recording { .. }
-                | OverlayState::Transcribing { .. }
-                | OverlayState::Polishing { .. } => {
-                    self.set_click_through(true);
-                    self.action_btn_rect = None;
-                    self.set_hover_action(false);
-                    let was_hidden = matches!(self.state, OverlayState::Hidden);
-                    if was_hidden || self.anchor_cursor.is_none() {
-                        let mut pt = POINT::default();
-                        unsafe {
-                            let _ = GetCursorPos(&mut pt);
-                        }
-                        self.anchor_cursor = Some(pt);
-                    }
-                    self.state = next;
-                    self.render_and_present();
-                    unsafe {
-                        let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
-                        let _ = SetTimer(self.hwnd, TIMER_ANIM, ANIM_INTERVAL_MS, None);
-                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                    }
-                }
+            let auto_hide = match &next {
                 OverlayState::ToastLearning { duration_ms, .. }
                 | OverlayState::ToastFailedRecording { duration_ms, .. } => {
-                    // Temporarily remove WS_EX_TRANSPARENT so the inline `撤销`/`重试` button is clickable
-                    // while keeping WS_EX_NOACTIVATE + WM_MOUSEACTIVATE(MA_NOACTIVATE) so focus never shifts!
-                    self.set_click_through(false);
-                    self.set_hover_action(false);
-                    self.is_mouse_tracking = false;
-                    if self.anchor_cursor.is_none() {
-                        let mut pt = POINT::default();
-                        unsafe {
-                            let _ = GetCursorPos(&mut pt);
-                        }
-                        self.anchor_cursor = Some(pt);
-                    }
-                    self.state = next;
-                    self.render_and_present();
-                    unsafe {
-                        let _ = KillTimer(self.hwnd, TIMER_ANIM);
-                        let _ = SetTimer(
-                            self.hwnd,
-                            TIMER_AUTOHIDE,
-                            duration_ms.clamp(2_000, 15_000) as u32,
-                            None,
-                        );
-                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                    }
+                    Some((*duration_ms).clamp(2_000, 15_000))
                 }
                 OverlayState::ToastInfo { duration_ms, .. }
                 | OverlayState::ToastSuccess { duration_ms, .. }
                 | OverlayState::ToastError { duration_ms, .. } => {
-                    self.set_click_through(true);
-                    self.action_btn_rect = None;
-                    self.set_hover_action(false);
-                    if self.anchor_cursor.is_none() {
-                        let mut pt = POINT::default();
-                        unsafe {
-                            let _ = GetCursorPos(&mut pt);
-                        }
-                        self.anchor_cursor = Some(pt);
-                    }
-                    self.state = next;
-                    self.render_and_present();
-                    unsafe {
-                        let _ = KillTimer(self.hwnd, TIMER_ANIM);
-                        let _ = SetTimer(
-                            self.hwnd,
-                            TIMER_AUTOHIDE,
-                            duration_ms.clamp(800, 8000) as u32,
-                            None,
-                        );
-                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                    }
+                    Some((*duration_ms).clamp(800, 8_000))
                 }
+                _ => None,
+            };
+            // An older task's notification must never replace the live mic.
+            if auto_hide.is_some() && self.has_foreground_task() {
+                return;
+            }
+            if matches!(next, OverlayState::PreparingMic { .. } | OverlayState::Recording { .. })
+                && !self.has_foreground_task()
+            {
+                self.anchor_cursor = None;
+                self.raised_at = (!self.pending.is_empty()).then(Instant::now);
+            }
+            if !matches!(next, OverlayState::Recording { .. }) {
+                self.smoothed_bars = [0.0; BAR_COUNT];
+            }
+            self.state = next;
+            self.set_hover_action(false);
+            self.is_mouse_tracking = false;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
+                if let Some(ms) = auto_hide {
+                    let _ = SetTimer(self.hwnd, TIMER_AUTOHIDE, ms as u32, None);
+                }
+            }
+        }
+
+        fn show_draft(&self) -> bool {
+            self.pending.is_empty() && (self.draft_count.is_some() || self.draft_armed)
+        }
+
+        // Refresh only once per command batch. The queue outlives foreground hide / toast expiry.
+        fn refresh(&mut self) {
+            let animated = self.has_foreground_task() || !self.pending.is_empty();
+            if !self.config.enabled
+                || (!animated && matches!(self.state, OverlayState::Hidden) && !self.show_draft())
+            {
+                self.set_click_through(true);
+                self.action_btn_rect = None;
+                self.anchor_cursor = None;
+                self.set_hover_action(false);
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_ANIM);
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                return;
+            }
+            self.set_click_through(!self.is_actionable_toast());
+            if self.anchor_cursor.is_none() {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                self.anchor_cursor = Some(pt);
+            }
+            self.render_and_present();
+            unsafe {
+                if animated {
+                    let _ = SetTimer(self.hwnd, TIMER_ANIM, ANIM_INTERVAL_MS, None);
+                } else {
+                    let _ = KillTimer(self.hwnd, TIMER_ANIM);
+                }
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
         }
 
@@ -546,15 +552,35 @@ mod platform {
         }
 
         fn render_and_present(&mut self) {
-            if matches!(self.state, OverlayState::Hidden) {
+            let foreground = !matches!(self.state, OverlayState::Hidden) || self.show_draft();
+            if !self.config.enabled || (!foreground && self.pending.is_empty()) {
                 return;
             }
 
             let (label, dot_color, text_color, show_bars, pulse_dot, action_btn_label) =
                 match &self.state {
-                    OverlayState::Hidden => return,
+                    OverlayState::Hidden if self.draft_armed => (
+                        "合稿待上屏".to_string(),
+                        COLOR_DOT_POLISHING,
+                        COLOR_TEXT_PRIMARY,
+                        false,
+                        false,
+                        Some("Ctrl+Alt+Enter 上屏  ·  Esc 取消"),
+                    ),
+                    OverlayState::Hidden => (
+                        format!("合稿 · 已收 {} 段", self.draft_count.unwrap_or_default()),
+                        COLOR_DOT_INFO,
+                        COLOR_TEXT_PRIMARY,
+                        false,
+                        false,
+                        Some("暂不上屏"),
+                    ),
                     OverlayState::PreparingMic { force_raw } => (
-                        format_preparing_mic_label(*force_raw).to_string(),
+                        if self.draft_count.is_some() {
+                            "合稿 · 启动麦克风…".to_string()
+                        } else {
+                            format_preparing_mic_label(*force_raw).to_string()
+                        },
                         COLOR_DOT_TRANSCRIBING,
                         COLOR_TEXT_PRIMARY,
                         false,
@@ -566,7 +592,9 @@ mod platform {
                         force_raw,
                     } => {
                         let secs = started_at.elapsed().as_secs_f32();
-                        let label = if *force_raw {
+                        let label = if self.draft_count.is_some() {
+                            format!("合稿 · 录音中 {secs:.1}s")
+                        } else if *force_raw {
                             format!("纯识别 {:.1}s", secs)
                         } else {
                             format!("录音中 {:.1}s", secs)
@@ -645,7 +673,14 @@ mod platform {
                         None,
                     ),
                 };
-            let show_action_btn = action_btn_label.is_some();
+            let foreground_hint = match &self.state {
+                _ if self.cancel_key.is_empty() && self.has_foreground_task() => String::new(),
+                OverlayState::PreparingMic { .. }
+                | OverlayState::Recording { .. }
+                | OverlayState::Transcribing { .. } => format!("{} 取消", self.cancel_key),
+                OverlayState::Polishing { .. } => format!("{} 原文", self.cancel_key),
+                _ => action_btn_label.unwrap_or("").to_owned(),
+            };
 
             unsafe {
                 let (work, scale) =
@@ -658,60 +693,123 @@ mod platform {
 
                 let font_px = 13.0 * scale;
                 let (font_family, font) = create_ui_font(font_px);
-                let label_w: Vec<u16> = label.encode_utf16().collect();
-                let measured_text_w = measure_text_width(screen_dc, font, &label_w);
-
-                let action_label_w: Vec<u16> = action_btn_label
-                    .unwrap_or("")
-                    .encode_utf16()
-                    .collect();
-                let (btn_font_family, btn_font) = if show_action_btn {
-                    create_ui_font(12.0 * scale)
-                } else {
-                    (std::ptr::null_mut(), std::ptr::null_mut())
-                };
+                let (btn_font_family, btn_font) = create_ui_font(12.0 * scale);
                 let btn_gap = 10.0 * scale;
                 let btn_pad_x = 9.0 * scale;
                 let btn_h = (22.0 * scale).round();
-                let btn_w = if show_action_btn {
-                    let bw = measure_text_width(screen_dc, btn_font, &action_label_w);
-                    (bw + btn_pad_x * 2.0).max(42.0 * scale).round()
-                } else {
-                    0.0
-                };
-                let action_section_w = if show_action_btn { btn_gap + btn_w } else { 0.0 };
-
                 let pad_left = 14.0 * scale;
-                let pad_right = if show_action_btn { 10.0 * scale } else { 15.0 * scale };
                 let dot_diam = 8.0 * scale;
                 let gap = 9.0 * scale;
                 let bar_w = 2.6 * scale;
                 let bar_gap = 2.5 * scale;
-                let bars_total_w = if show_bars {
-                    BAR_COUNT as f32 * bar_w + (BAR_COUNT - 1) as f32 * bar_gap + gap
-                } else {
-                    0.0
-                };
-
+                let bars_total_w = BAR_COUNT as f32 * bar_w + (BAR_COUNT - 1) as f32 * bar_gap + gap;
                 let pill_h = (36.0 * scale).round();
-                let max_pill_w = if show_action_btn {
-                    540.0 * scale
-                } else {
-                    440.0 * scale
-                };
-                let pill_w = (pad_left
-                    + dot_diam
-                    + gap
-                    + bars_total_w
-                    + measured_text_w
-                    + action_section_w
-                    + pad_right)
-                    .clamp(112.0 * scale, max_pill_w)
-                    .round();
-
+                let stride = (44.0 * scale).round();
                 let shadow_pad = (10.0 * scale).round();
-                let bmp_w = (pill_w + shadow_pad * 2.0) as i32;
-                let bmp_h = (pill_h + shadow_pad * 2.0) as i32;
+
+                struct Pill {
+                    label: Vec<u16>,
+                    badge: Vec<u16>,
+                    dot: u32,
+                    ink: u32,
+                    bars: bool,
+                    pulse: bool,
+                    width: f32,
+                    badge_width: f32,
+                }
+
+                // Row zero stays pinned; older segments stack away from the active mic.
+                let mut pills = Vec::new();
+                let mut add = |text: String, dot, ink, bars, pulse, hint: &str| {
+                    let label: Vec<u16> = text.encode_utf16().collect();
+                    let badge: Vec<u16> = hint.encode_utf16().collect();
+                    let badge_width = if badge.is_empty() {
+                        0.0
+                    } else {
+                        let bw = measure_text_width(screen_dc, btn_font, &badge);
+                        (bw + btn_pad_x * 2.0).max(42.0 * scale).round()
+                    };
+                    let text_width = measure_text_width(screen_dc, font, &label);
+                    let tail = if badge.is_empty() {
+                        15.0 * scale
+                    } else {
+                        btn_gap + badge_width + 10.0 * scale
+                    };
+                    let width = pad_left + dot_diam + gap + text_width + tail
+                        + if bars { bars_total_w } else { 0.0 };
+                    pills.push(Pill {
+                        label,
+                        badge,
+                        dot,
+                        ink,
+                        bars,
+                        pulse,
+                        badge_width,
+                        width: width.clamp(112.0 * scale, 540.0 * scale).round(),
+                    });
+                };
+                if foreground {
+                    add(label, dot_color, text_color, show_bars, pulse_dot, &foreground_hint);
+                }
+                let mut folded = 0;
+                for (i, row) in self.pending.iter().enumerate().rev() {
+                    // Keep the oldest, newest and shortcut targets visible on long queues.
+                    if self.pending.len() > 4
+                        && i != 0
+                        && i + 1 < self.pending.len()
+                        && row.hint.is_empty()
+                    {
+                        folded += 1;
+                        continue;
+                    }
+                    if folded > 0 {
+                        add(
+                            format!("另有 {folded} 段排队中"),
+                            COLOR_DOT_INFO,
+                            COLOR_TEXT_PRIMARY,
+                            false,
+                            false,
+                            "",
+                        );
+                        folded = 0;
+                    }
+                    let secs = row.started_at.elapsed().as_secs_f32();
+                    let (status, color) = match &row.stage {
+                        PendingStage::Transcribing(provider) => (
+                            format_transcribing_label(provider, secs),
+                            COLOR_DOT_TRANSCRIBING,
+                        ),
+                        PendingStage::Polishing(tokens) => (
+                            format!("润色中 · {} tok · {secs:.1}s", tokens.load(Ordering::Relaxed)),
+                            COLOR_DOT_POLISHING,
+                        ),
+                        PendingStage::Ready => ("等待上屏".into(), COLOR_DOT_INFO),
+                        PendingStage::Injecting => ("正在上屏".into(), COLOR_DOT_POLISHING),
+                    };
+                    let pulse = matches!(
+                        row.stage,
+                        PendingStage::Transcribing(_) | PendingStage::Polishing(_)
+                    );
+                    add(
+                        format!("#{}  {status}", row.id),
+                        color,
+                        COLOR_TEXT_PRIMARY,
+                        false,
+                        pulse,
+                        &row.hint,
+                    );
+                }
+                let width = pills.iter().map(|row| row.width).fold(0.0, f32::max);
+                let stack_h = (pills.len() - 1) as f32 * stride;
+                let bmp_w = (width + shadow_pad * 2.0) as i32;
+                let bmp_h = (pill_h + stack_h + shadow_pad * 2.0) as i32;
+                let cursor_y = self.anchor_cursor.map_or(work.bottom, |pt| pt.y) + (20.0 * scale) as i32;
+                let stack_down = self.config.position == OverlayPosition::NearCursor
+                    && cursor_y - (stack_h as i32) < work.top + 8;
+                let slide = self.raised_at.map_or(0.0, |at| {
+                    let remaining = (1.0 - at.elapsed().as_secs_f32() / 0.18).max(0.0);
+                    (8.0 * scale * remaining.powi(3)).round()
+                });
 
                 let mem_dc = CreateCompatibleDC(screen_dc);
                 if mem_dc.0.is_null() {
@@ -798,189 +896,209 @@ mod platform {
                             let _ = GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
                             let _ = GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
 
-                            let px = shadow_pad;
-                            let py = shadow_pad;
-                            let radius = pill_h * 0.5;
+                            for (index, row) in pills.iter().enumerate().rev() {
+                                let pill_w = row.width;
+                                let px = ((bmp_w as f32 - pill_w) * 0.5).round();
+                                let offset = index as f32 * stride
+                                    - if foreground && index > 0 { slide } else { 0.0 };
+                                let inset = if index == 0 { 0.0 } else { (2.0 * scale).round() };
+                                let py = shadow_pad + inset
+                                    + if stack_down { offset } else { stack_h - offset };
+                                let pill_h = pill_h - 2.0 * inset;
+                                let dot_color = row.dot;
+                                let text_color = if index == 0 { row.ink } else { 0xFF5D_5B55 };
+                                let show_bars = row.bars;
+                                let pulse_dot = row.pulse;
+                                let label_w = &row.label;
+                                let action_label_w = &row.badge;
+                                let show_action_btn = !action_label_w.is_empty();
+                                let actionable = index == 0 && self.is_actionable_toast();
+                                let btn_w = row.badge_width;
+                                let pad_right = if show_action_btn { 10.0 * scale } else { 15.0 * scale };
+                                let radius = pill_h * 0.5;
 
-                            // Soft multi-layer Notion drop shadow
-                            for (spread, dy, alpha) in [
-                                (3.5 * scale, 3.0 * scale, 10u8),
-                                (2.2 * scale, 2.0 * scale, 14u8),
-                                (1.0 * scale, 1.0 * scale, 18u8),
-                            ] {
-                                fill_rounded_rect(
-                                    g,
-                                    px - spread * 0.5,
-                                    py + dy - spread * 0.3,
-                                    pill_w + spread,
-                                    pill_h + spread * 0.6,
-                                    radius + spread * 0.4,
-                                    with_alpha(0x000F_0F0F, alpha),
-                                );
-                            }
-
-                            // Crisp white capsule + subtle Notion #E5E5E3 border
-                            fill_rounded_rect(g, px, py, pill_w, pill_h, radius, COLOR_PILL_BG);
-                            stroke_rounded_rect(
-                                g,
-                                RectF {
-                                    X: px + 0.5,
-                                    Y: py + 0.5,
-                                    Width: pill_w - 1.0,
-                                    Height: pill_h - 1.0,
-                                },
-                                radius - 0.5,
-                                COLOR_PILL_BORDER,
-                                (1.0 * scale).max(1.0),
-                            );
-
-                            let cy = py + pill_h * 0.5;
-                            let mut cursor_x = px + pad_left;
-
-                            // Status dot (+ soft breathing halo when active)
-                            let dot_cx = cursor_x + dot_diam * 0.5;
-                            if pulse_dot {
-                                let pulse =
-                                    0.5 + 0.5 * (self.anim_tick as f32 * 0.16).sin();
-                                let halo_r = dot_diam * (0.62 + 0.32 * pulse);
-                                let halo_alpha = (38.0 + 44.0 * pulse) as u8;
-                                fill_circle(g, dot_cx, cy, halo_r, with_alpha(dot_color, halo_alpha));
-                            }
-                            fill_circle(g, dot_cx, cy, dot_diam * 0.5, dot_color);
-                            cursor_x += dot_diam + gap;
-
-                            // 6 smooth animated audio-level capsule bars while recording
-                            if show_bars {
-                                let min_h = 3.5 * scale;
-                                let max_h = 16.0 * scale;
-                                let bar_color = with_alpha(dot_color, 210);
-                                for &level in &self.smoothed_bars {
-                                    let bh = (min_h + level.clamp(0.0, 1.0) * (max_h - min_h))
-                                        .clamp(min_h, max_h);
-                                    let by = cy - bh * 0.5;
+                                // Soft multi-layer Notion drop shadow
+                                for (spread, dy, alpha) in [
+                                    (3.5 * scale, 3.0 * scale, 10u8),
+                                    (2.2 * scale, 2.0 * scale, 14u8),
+                                    (1.0 * scale, 1.0 * scale, 18u8),
+                                ] {
                                     fill_rounded_rect(
                                         g,
-                                        cursor_x,
-                                        by,
-                                        bar_w,
-                                        bh,
-                                        bar_w * 0.5,
-                                        bar_color,
+                                        px - spread * 0.5,
+                                        py + dy - spread * 0.3,
+                                        pill_w + spread,
+                                        pill_h + spread * 0.6,
+                                        radius + spread * 0.4,
+                                        with_alpha(0x000F_0F0F, alpha),
                                     );
-                                    cursor_x += bar_w + bar_gap;
                                 }
-                                cursor_x += gap - bar_gap;
-                            }
 
-                            // Crisp anti-aliased Chinese/Latin status label
-                            let text_right_edge = if show_action_btn {
-                                px + pill_w - pad_right - btn_w - btn_gap + 4.0 * scale
-                            } else {
-                                px + pill_w - pad_right + 4.0 * scale
-                            };
-                            if !font.is_null() {
-                                let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
-                                let _ = GdipCreateStringFormat(STRING_FORMAT_FLAGS_NO_WRAP, 0, &mut fmt);
-                                if !fmt.is_null() {
-                                    let _ = GdipSetStringFormatAlign(fmt, StringAlignmentNear);
-                                    let _ = GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
-                                }
-                                let mut text_brush: *mut GpSolidFill = std::ptr::null_mut();
-                                if GdipCreateSolidFill(text_color, &mut text_brush).0 == 0
-                                    && !text_brush.is_null()
-                                {
-                                    let text_rect = RectF {
-                                        X: cursor_x,
-                                        Y: py + 0.5 * scale,
-                                        Width: (text_right_edge - cursor_x).max(20.0),
-                                        Height: pill_h,
-                                    };
-                                    let _ = GdipDrawString(
-                                        g,
-                                        PCWSTR(label_w.as_ptr()),
-                                        label_w.len() as i32,
-                                        font,
-                                        &text_rect,
-                                        fmt,
-                                        text_brush as *mut GpBrush,
-                                    );
-                                    let _ = GdipDeleteBrush(text_brush as *mut GpBrush);
-                                }
-                                if !fmt.is_null() {
-                                    let _ = GdipDeleteStringFormat(fmt);
-                                }
-                            }
-
-                            // Inline clickable non-activating Notion action button (`撤销` / `重试`)
-                            if show_action_btn {
-                                let bx = (px + pill_w - pad_right - btn_w).round();
-                                let by = (cy - btn_h * 0.5).round();
-                                let br = (6.0 * scale).min(btn_h * 0.5);
-                                let bg = if self.hover_action_btn {
-                                    COLOR_BTN_BG_HOVER
-                                } else {
-                                    COLOR_BTN_BG
-                                };
-                                fill_rounded_rect(g, bx, by, btn_w, btn_h, br, bg);
+                                // Crisp white capsule + subtle Notion #E5E5E3 border
+                                fill_rounded_rect(g, px, py, pill_w, pill_h, radius, COLOR_PILL_BG);
                                 stroke_rounded_rect(
                                     g,
                                     RectF {
-                                        X: bx + 0.5,
-                                        Y: by + 0.5,
-                                        Width: btn_w - 1.0,
-                                        Height: btn_h - 1.0,
+                                        X: px + 0.5,
+                                        Y: py + 0.5,
+                                        Width: pill_w - 1.0,
+                                        Height: pill_h - 1.0,
                                     },
-                                    br,
-                                    COLOR_BTN_BORDER,
+                                    radius - 0.5,
+                                    COLOR_PILL_BORDER,
                                     (1.0 * scale).max(1.0),
                                 );
 
-                                if !btn_font.is_null() {
-                                    let mut bfmt: *mut GpStringFormat = std::ptr::null_mut();
-                                    let _ = GdipCreateStringFormat(
-                                        STRING_FORMAT_FLAGS_NO_WRAP,
-                                        0,
-                                        &mut bfmt,
-                                    );
-                                    if !bfmt.is_null() {
-                                        let _ = GdipSetStringFormatAlign(bfmt, StringAlignmentCenter);
-                                        let _ =
-                                            GdipSetStringFormatLineAlign(bfmt, StringAlignmentCenter);
+                                let cy = py + pill_h * 0.5;
+                                let mut cursor_x = px + pad_left;
+
+                                // Status dot (+ soft breathing halo when active)
+                                let dot_cx = cursor_x + dot_diam * 0.5;
+                                if pulse_dot {
+                                    let pulse =
+                                        0.5 + 0.5 * (self.anim_tick as f32 * 0.16).sin();
+                                    let halo_r = dot_diam * (0.62 + 0.32 * pulse);
+                                    let halo_alpha = (38.0 + 44.0 * pulse) as u8;
+                                    fill_circle(g, dot_cx, cy, halo_r, with_alpha(dot_color, halo_alpha));
+                                }
+                                fill_circle(g, dot_cx, cy, dot_diam * 0.5, dot_color);
+                                cursor_x += dot_diam + gap;
+
+                                // 6 smooth animated audio-level capsule bars while recording
+                                if show_bars {
+                                    let min_h = 3.5 * scale;
+                                    let max_h = 16.0 * scale;
+                                    let bar_color = with_alpha(dot_color, 210);
+                                    for &level in &self.smoothed_bars {
+                                        let bh = (min_h + level.clamp(0.0, 1.0) * (max_h - min_h))
+                                            .clamp(min_h, max_h);
+                                        let by = cy - bh * 0.5;
+                                        fill_rounded_rect(
+                                            g,
+                                            cursor_x,
+                                            by,
+                                            bar_w,
+                                            bh,
+                                            bar_w * 0.5,
+                                            bar_color,
+                                        );
+                                        cursor_x += bar_w + bar_gap;
                                     }
-                                    let mut bbrush: *mut GpSolidFill = std::ptr::null_mut();
-                                    if GdipCreateSolidFill(COLOR_TEXT_PRIMARY, &mut bbrush).0 == 0
-                                        && !bbrush.is_null()
+                                    cursor_x += gap - bar_gap;
+                                }
+
+                                // Crisp anti-aliased Chinese/Latin status label
+                                let text_right_edge = if show_action_btn {
+                                    px + pill_w - pad_right - btn_w - btn_gap + 4.0 * scale
+                                } else {
+                                    px + pill_w - pad_right + 4.0 * scale
+                                };
+                                if !font.is_null() {
+                                    let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
+                                    let _ = GdipCreateStringFormat(STRING_FORMAT_FLAGS_NO_WRAP, 0, &mut fmt);
+                                    if !fmt.is_null() {
+                                        let _ = GdipSetStringFormatAlign(fmt, StringAlignmentNear);
+                                        let _ = GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
+                                    }
+                                    let mut text_brush: *mut GpSolidFill = std::ptr::null_mut();
+                                    if GdipCreateSolidFill(text_color, &mut text_brush).0 == 0
+                                        && !text_brush.is_null()
                                     {
-                                        let brect = RectF {
-                                            X: bx,
-                                            Y: by + 0.5 * scale,
-                                            Width: btn_w,
-                                            Height: btn_h,
+                                        let text_rect = RectF {
+                                            X: cursor_x,
+                                            Y: py + 0.5 * scale,
+                                            Width: (text_right_edge - cursor_x).max(20.0),
+                                            Height: pill_h,
                                         };
                                         let _ = GdipDrawString(
                                             g,
-                                            PCWSTR(action_label_w.as_ptr()),
-                                            action_label_w.len() as i32,
-                                            btn_font,
-                                            &brect,
-                                            bfmt,
-                                            bbrush as *mut GpBrush,
+                                            PCWSTR(label_w.as_ptr()),
+                                            label_w.len() as i32,
+                                            font,
+                                            &text_rect,
+                                            fmt,
+                                            text_brush as *mut GpBrush,
                                         );
-                                        let _ = GdipDeleteBrush(bbrush as *mut GpBrush);
+                                        let _ = GdipDeleteBrush(text_brush as *mut GpBrush);
                                     }
-                                    if !bfmt.is_null() {
-                                        let _ = GdipDeleteStringFormat(bfmt);
+                                    if !fmt.is_null() {
+                                        let _ = GdipDeleteStringFormat(fmt);
                                     }
                                 }
 
-                                computed_action_rect = Some(RECT {
-                                    left: bx.floor() as i32,
-                                    top: by.floor() as i32,
-                                    right: (bx + btn_w).ceil() as i32,
-                                    bottom: (by + btn_h).ceil() as i32,
-                                });
-                            }
+                                // Shortcut badges are informational. Only toast actions accept clicks.
+                                if show_action_btn {
+                                    let bx = (px + pill_w - pad_right - btn_w).round();
+                                    let by = (cy - btn_h * 0.5).round();
+                                    let br = (6.0 * scale).min(btn_h * 0.5);
+                                    let bg = if actionable && self.hover_action_btn {
+                                        COLOR_BTN_BG_HOVER
+                                    } else {
+                                        COLOR_BTN_BG
+                                    };
+                                    fill_rounded_rect(g, bx, by, btn_w, btn_h, br, bg);
+                                    stroke_rounded_rect(
+                                        g,
+                                        RectF {
+                                            X: bx + 0.5,
+                                            Y: by + 0.5,
+                                            Width: btn_w - 1.0,
+                                            Height: btn_h - 1.0,
+                                        },
+                                        br,
+                                        COLOR_BTN_BORDER,
+                                        (1.0 * scale).max(1.0),
+                                    );
 
+                                    if !btn_font.is_null() {
+                                        let mut bfmt: *mut GpStringFormat = std::ptr::null_mut();
+                                        let _ = GdipCreateStringFormat(
+                                            STRING_FORMAT_FLAGS_NO_WRAP,
+                                            0,
+                                            &mut bfmt,
+                                        );
+                                        if !bfmt.is_null() {
+                                            let _ = GdipSetStringFormatAlign(bfmt, StringAlignmentCenter);
+                                            let _ =
+                                                GdipSetStringFormatLineAlign(bfmt, StringAlignmentCenter);
+                                        }
+                                        let mut bbrush: *mut GpSolidFill = std::ptr::null_mut();
+                                        let key_color = if actionable { COLOR_TEXT_PRIMARY } else { 0xFF68_665F };
+                                        if GdipCreateSolidFill(key_color, &mut bbrush).0 == 0
+                                            && !bbrush.is_null()
+                                        {
+                                            let brect = RectF {
+                                                X: bx,
+                                                Y: by + 0.5 * scale,
+                                                Width: btn_w,
+                                                Height: btn_h,
+                                            };
+                                            let _ = GdipDrawString(
+                                                g,
+                                                PCWSTR(action_label_w.as_ptr()),
+                                                action_label_w.len() as i32,
+                                                btn_font,
+                                                &brect,
+                                                bfmt,
+                                                bbrush as *mut GpBrush,
+                                            );
+                                            let _ = GdipDeleteBrush(bbrush as *mut GpBrush);
+                                        }
+                                        if !bfmt.is_null() {
+                                            let _ = GdipDeleteStringFormat(bfmt);
+                                        }
+                                    }
+
+                                    if actionable {
+                                        computed_action_rect = Some(RECT {
+                                            left: bx.floor() as i32,
+                                            top: by.floor() as i32,
+                                            right: (bx + btn_w).ceil() as i32,
+                                            bottom: (by + btn_h).ceil() as i32,
+                                        });
+                                    }
+                                }
+                            }
                             let _ = GdipDeleteGraphics(g);
                         }
                         let _ = GdipDisposeImage(gp_bitmap as *mut _);
@@ -1004,7 +1122,7 @@ mod platform {
                             y: work.bottom - bmp_h - margin_bottom,
                         });
                         let raw_x = pt.x - bmp_w / 2;
-                        let raw_y = pt.y + (20.0 * scale) as i32;
+                        let raw_y = cursor_y - if stack_down { 0 } else { stack_h as i32 };
                         let min_x = work.left + 8;
                         let max_x = (work.right - bmp_w - 8).max(min_x);
                         let min_y = work.top + 8;
@@ -1073,19 +1191,16 @@ mod platform {
                             while let Ok(cmd) = rt.cmd_rx.try_recv() {
                                 match cmd {
                                     OverlayCommand::SetState(state) => rt.apply_state(state),
-                                    OverlayCommand::UpdateConfig(cfg) => {
-                                        let was_enabled = rt.config.enabled;
-                                        rt.config = cfg;
-                                        if !rt.config.enabled {
-                                            rt.hide();
-                                        } else if was_enabled
-                                            && !matches!(rt.state, OverlayState::Hidden)
-                                        {
-                                            rt.render_and_present();
-                                        }
+                                    OverlayCommand::SetPending(rows) => rt.pending = rows,
+                                    OverlayCommand::SetCancelKey(key) => rt.cancel_key = key,
+                                    OverlayCommand::SetDraft { collecting, count, armed } => {
+                                        rt.draft_count = collecting.then_some(count);
+                                        rt.draft_armed = armed;
                                     }
+                                    OverlayCommand::UpdateConfig(cfg) => rt.config = cfg,
                                 }
                             }
+                            rt.refresh();
                         }
                     }
                 });
@@ -1095,7 +1210,11 @@ mod platform {
                 OVERLAY_RT.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(rt) = b.as_mut() {
-                            rt.hide();
+                            rt.pending.clear();
+                            rt.draft_count = None;
+                            rt.draft_armed = false;
+                            rt.apply_state(OverlayState::Hidden);
+                            rt.refresh();
                         }
                     }
                 });
@@ -1193,6 +1312,7 @@ mod platform {
                                         text: feedback.to_string(),
                                         duration_ms: 1_800,
                                     });
+                                    rt.refresh();
                                 }
                             }
                         }
@@ -1206,7 +1326,10 @@ mod platform {
                         if let Some(rt) = b.as_mut() {
                             match w_param.0 {
                                 TIMER_ANIM => rt.step_animation(),
-                                TIMER_AUTOHIDE => rt.hide(),
+                                TIMER_AUTOHIDE if !rt.has_foreground_task() => {
+                                    rt.apply_state(OverlayState::Hidden);
+                                    rt.refresh();
+                                }
                                 _ => {}
                             }
                         }
@@ -1322,6 +1445,11 @@ mod platform {
                             hwnd,
                             config: initial_config,
                             state: OverlayState::Hidden,
+                            pending: Vec::new(),
+                            cancel_key: "Esc".into(),
+                            draft_count: None,
+                            draft_armed: false,
+                            raised_at: None,
                             audio_level_bits: level_clone,
                             polish_tokens: polish_tokens_clone,
                             smoothed_bars: [0.0; BAR_COUNT],
@@ -1387,8 +1515,8 @@ mod platform {
             self.polish_tokens.store(count, Ordering::Relaxed);
         }
 
-        pub fn set_state(&self, state: OverlayState) {
-            let _ = self.cmd_tx.send(OverlayCommand::SetState(state));
+        fn send(&self, command: OverlayCommand) {
+            let _ = self.cmd_tx.send(command);
             unsafe {
                 let _ = PostMessageW(
                     HWND(self.hwnd_raw as *mut c_void),
@@ -1397,6 +1525,22 @@ mod platform {
                     LPARAM(0),
                 );
             }
+        }
+
+        pub fn set_state(&self, state: OverlayState) {
+            self.send(OverlayCommand::SetState(state));
+        }
+
+        pub fn set_pending(&self, rows: Vec<PendingCapsule>) {
+            self.send(OverlayCommand::SetPending(rows));
+        }
+
+        pub fn set_draft(&self, collecting: bool, count: usize, armed: bool) {
+            self.send(OverlayCommand::SetDraft { collecting, count, armed });
+        }
+
+        pub fn set_cancel_key(&self, key: String) {
+            self.send(OverlayCommand::SetCancelKey(key));
         }
 
         pub fn hide(&self) {
@@ -1406,15 +1550,7 @@ mod platform {
         }
 
         pub fn update_config(&self, config: OverlayConfig) {
-            let _ = self.cmd_tx.send(OverlayCommand::UpdateConfig(config));
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(self.hwnd_raw as *mut c_void),
-                    WM_OVERLAY_CMD,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+            self.send(OverlayCommand::UpdateConfig(config));
         }
 
         pub fn shutdown(mut self) {
@@ -1455,6 +1591,11 @@ mod platform {
                 hwnd: HWND(std::ptr::null_mut()),
                 config: OverlayConfig::default(),
                 state: OverlayState::Hidden,
+                pending: Vec::new(),
+                cancel_key: "Esc".into(),
+                draft_count: None,
+                draft_armed: false,
+                raised_at: None,
                 audio_level_bits: Arc::new(AtomicU32::new(0)),
                 polish_tokens: Arc::new(AtomicUsize::new(0)),
                 smoothed_bars: [0.0; BAR_COUNT],
@@ -1529,6 +1670,9 @@ impl OverlayHandle {
     }
 
     pub fn set_state(&self, _state: OverlayState) {}
+    pub fn set_pending(&self, _rows: Vec<PendingCapsule>) {}
+    pub fn set_draft(&self, _collecting: bool, _count: usize, _armed: bool) {}
+    pub fn set_cancel_key(&self, _key: String) {}
     pub fn hide(&self) {}
     pub fn update_config(&self, _config: OverlayConfig) {}
     pub fn shutdown(self) {}

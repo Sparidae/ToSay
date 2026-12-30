@@ -101,6 +101,7 @@ pub async fn transcribe(
         latency_ms: start.elapsed().as_millis() as u64,
         provider: AsrProviderKind::OpenaiCompat,
         model: model.to_string(),
+        usage: None,
         fallback_from: None,
     })
 }

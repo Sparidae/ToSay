@@ -1,11 +1,18 @@
-use crate::models::LlmUsage;
+use crate::models::{AsrUsage, LlmUsage};
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 
 /// Monotonically increasing version of the built-in official pricing ledger.
 /// Incrementing this triggers automatic historical cost recalculation from
 /// `history.jsonl` + `learning_usage.jsonl` on startup.
-pub const PRICING_LEDGER_VERSION: u32 = 1;
+pub const PRICING_LEDGER_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum AsrRate {
+    Duration { cny_per_hour: f64, cny_per_second: f64 },
+    Tokens { input_per_1m_cny: f64, output_per_1m_cny: f64 },
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AsrPriceRule {
@@ -15,8 +22,8 @@ pub struct AsrPriceRule {
     pub effective_from: String,
     /// Optional RFC 3339 exclusive end timestamp (`None` = currently active).
     pub effective_until: Option<String>,
-    pub cny_per_hour: f64,
-    pub cny_per_second: f64,
+    #[serde(flatten)]
+    pub rate: AsrRate,
     pub promo_note: Option<String>,
     pub source_note: String,
 }
@@ -55,14 +62,25 @@ const DEEPSEEK_PEAK_RULE_NOTE: &str =
     "北京时间工作日 09:00–12:00、14:00–18:00 正常价，其余时段与周末 5 折";
 
 pub fn default_asr_rules() -> Vec<AsrPriceRule> {
+    let qwen_audio = |model: &str, input_per_1m_cny, output_per_1m_cny| AsrPriceRule {
+        model: model.to_string(),
+        provider_label: "阿里云百炼".to_string(),
+        effective_from: "2026-12-30T00:00:00+08:00".to_string(),
+        effective_until: None,
+        rate: AsrRate::Tokens { input_per_1m_cny, output_per_1m_cny },
+        promo_note: None,
+        source_note: "help.aliyun.com 华北2(北京)".to_string(),
+    };
     vec![
+        qwen_audio("qwen-audio-3.1-asr-flash-message", 6.0, 4.5),
+        qwen_audio("qwen-audio-3.1-asr-flash-streaming", 6.0, 4.5),
+        qwen_audio("qwen-audio-3.1-asr-flash", 0.8, 2.7),
         AsrPriceRule {
             model: "qwen3-asr-flash-realtime".to_string(),
             provider_label: "阿里云百炼".to_string(),
             effective_from: "2025-01-01T00:00:00+08:00".to_string(),
             effective_until: None,
-            cny_per_hour: 1.188,
-            cny_per_second: 0.00033,
+            rate: AsrRate::Duration { cny_per_hour: 1.188, cny_per_second: 0.00033 },
             promo_note: Some("按输入音频时长计费（¥0.00033/秒）".to_string()),
             source_note: "help.aliyun.com 华北2(北京)".to_string(),
         },
@@ -71,8 +89,7 @@ pub fn default_asr_rules() -> Vec<AsrPriceRule> {
             provider_label: "阿里云百炼".to_string(),
             effective_from: "2025-01-01T00:00:00+08:00".to_string(),
             effective_until: None,
-            cny_per_hour: 1.188,
-            cny_per_second: 0.00033,
+            rate: AsrRate::Duration { cny_per_hour: 1.188, cny_per_second: 0.00033 },
             promo_note: Some("按输入音频时长计费（¥0.00033/秒）".to_string()),
             source_note: "help.aliyun.com 华北2(北京)".to_string(),
         },
@@ -81,8 +98,7 @@ pub fn default_asr_rules() -> Vec<AsrPriceRule> {
             provider_label: "阿里云百炼".to_string(),
             effective_from: "2025-01-01T00:00:00+08:00".to_string(),
             effective_until: None,
-            cny_per_hour: 0.792,
-            cny_per_second: 0.00022,
+            rate: AsrRate::Duration { cny_per_hour: 0.792, cny_per_second: 0.00022 },
             promo_note: Some("批式识别，按音频时长计费（¥0.00022/秒）".to_string()),
             source_note: "help.aliyun.com 华北2(北京)".to_string(),
         },
@@ -91,8 +107,7 @@ pub fn default_asr_rules() -> Vec<AsrPriceRule> {
             provider_label: "DeepSeek".to_string(),
             effective_from: "2026-11-01T00:00:00+08:00".to_string(),
             effective_until: None,
-            cny_per_hour: 0.39,
-            cny_per_second: 0.39 / 3600.0,
+            rate: AsrRate::Duration { cny_per_hour: 0.39, cny_per_second: 0.39 / 3600.0 },
             promo_note: Some("上线限时 5 折（刊例原价 ¥0.78/小时）".to_string()),
             source_note: "api-docs.deepseek.com".to_string(),
         },
@@ -101,8 +116,7 @@ pub fn default_asr_rules() -> Vec<AsrPriceRule> {
             provider_label: "OpenAI 兼容".to_string(),
             effective_from: "2025-01-01T00:00:00+08:00".to_string(),
             effective_until: None,
-            cny_per_hour: 2.61,
-            cny_per_second: 2.61 / 3600.0,
+            rate: AsrRate::Duration { cny_per_hour: 2.61, cny_per_second: 2.61 / 3600.0 },
             promo_note: Some("$0.006/分钟 折算参考".to_string()),
             source_note: "openai.com/api/pricing".to_string(),
         },
@@ -268,10 +282,11 @@ fn select_llm_rule<'a>(rules: &'a [LlmPriceRule], model: &str, at: DateTime<Utc>
         .min_by_key(|r| parse_ts_utc(&r.effective_from))
 }
 
-/// Resolves ASR transcription cost in CNY for `(model, duration_ms, timestamp)` using the time-versioned ledger.
-pub fn resolve_asr_cost_cny(model: &str, duration_ms: u64, ts: &str) -> f64 {
-    let rules = default_asr_rules();
-    resolve_asr_cost_cny_with_rules(&rules, model, duration_ms, ts)
+/// None means a token-priced call did not report its usage.
+pub fn resolve_asr_cost_cny(
+    model: &str, duration_ms: u64, ts: &str, usage: Option<&AsrUsage>,
+) -> Option<f64> {
+    resolve_asr_cost_cny_with_rules(&default_asr_rules(), model, duration_ms, ts, usage)
 }
 
 pub fn resolve_asr_cost_cny_with_rules(
@@ -279,15 +294,19 @@ pub fn resolve_asr_cost_cny_with_rules(
     model: &str,
     duration_ms: u64,
     ts: &str,
-) -> f64 {
-    if duration_ms == 0 {
-        return 0.0;
-    }
-    let at = parse_ts_utc(ts);
-    let Some(rule) = select_asr_rule(rules, model, at) else {
-        return 0.0;
+    usage: Option<&AsrUsage>,
+) -> Option<f64> {
+    let Some(rule) = select_asr_rule(rules, model, parse_ts_utc(ts)) else {
+        return Some(0.0);
     };
-    rule.cny_per_hour * (duration_ms as f64 / 3_600_000.0)
+    match rule.rate {
+        AsrRate::Duration { cny_per_hour, .. } => Some(cny_per_hour * duration_ms as f64 / 3_600_000.0),
+        AsrRate::Tokens { input_per_1m_cny, output_per_1m_cny } => {
+            let usage = usage?;
+            Some((usage.input_tokens as f64 * input_per_1m_cny
+                + usage.output_tokens as f64 * output_per_1m_cny) / 1_000_000.0)
+        }
+    }
 }
 
 /// Resolves LLM token cost in CNY for `(model, usage, timestamp)` including Beijing peak/off-peak discounts.
@@ -371,15 +390,15 @@ mod tests {
     #[test]
     fn asr_and_llm_costs_respect_timestamps_and_peak_off_peak() {
         // 1 hour of qwen3-asr-flash-realtime = ¥1.188
-        let qwen_rt = resolve_asr_cost_cny("qwen3-asr-flash-realtime", 3_600_000, "2026-12-15T10:00:00+08:00");
+        let qwen_rt = resolve_asr_cost_cny("qwen3-asr-flash-realtime", 3_600_000, "2026-12-15T10:00:00+08:00", None).unwrap();
         assert!((qwen_rt - 1.188).abs() < 1e-9);
 
         // 1 hour of qwen3-asr-flash = ¥0.792
-        let qwen_batch = resolve_asr_cost_cny("qwen3-asr-flash", 3_600_000, "2026-12-15T10:00:00+08:00");
+        let qwen_batch = resolve_asr_cost_cny("qwen3-asr-flash", 3_600_000, "2026-12-15T10:00:00+08:00", None).unwrap();
         assert!((qwen_batch - 0.792).abs() < 1e-9);
 
         // 1 hour of deepseek-asr = ¥0.39 (50% launch promo)
-        let ds_asr = resolve_asr_cost_cny("deepseek-asr", 3_600_000, "2026-12-15T10:00:00+08:00");
+        let ds_asr = resolve_asr_cost_cny("deepseek-asr", 3_600_000, "2026-12-15T10:00:00+08:00", None).unwrap();
         assert!((ds_asr - 0.39).abs() < 1e-9);
 
         // LLM: 1M uncached input + 1M cached input + 1M output on deepseek-flash
@@ -409,14 +428,13 @@ mod tests {
             provider_label: "DeepSeek".to_string(),
             effective_from: "2027-01-01T00:00:00+08:00".to_string(),
             effective_until: None,
-            cny_per_hour: 0.78,
-            cny_per_second: 0.78 / 3600.0,
+            rate: AsrRate::Duration { cny_per_hour: 0.78, cny_per_second: 0.78 / 3600.0 },
             promo_note: None,
             source_note: "api-docs.deepseek.com".to_string(),
         });
 
-        let promo = resolve_asr_cost_cny_with_rules(&rules, "deepseek-asr", 3_600_000, "2026-12-15T10:00:00+08:00");
-        let list_price = resolve_asr_cost_cny_with_rules(&rules, "deepseek-asr", 3_600_000, "2027-01-02T10:00:00+08:00");
+        let promo = resolve_asr_cost_cny_with_rules(&rules, "deepseek-asr", 3_600_000, "2026-12-15T10:00:00+08:00", None).unwrap();
+        let list_price = resolve_asr_cost_cny_with_rules(&rules, "deepseek-asr", 3_600_000, "2027-01-02T10:00:00+08:00", None).unwrap();
         assert!((promo - 0.39).abs() < 1e-9);
         assert!((list_price - 0.78).abs() < 1e-9);
     }

@@ -1,8 +1,8 @@
 use crate::audio::{decode_wav_to_captured_audio, CapturedAudio};
 use crate::models::{
     sanitize_error_message, AppConfig, AppInfo, AsrProviderKind, CorrectionApplyMode,
-    CorrectionRule, CorrectionRuleSource, CorrectionRuleStatus, FailedRecording, HistoryEntry,
-    HistoryPage, HistoryQuery, LearningBatch, LearningUsageRecord, LlmUsage, ModelStat,
+    CorrectionRule, CorrectionRuleSource, CorrectionRuleStatus, FailedRecording, HistoryDelivery,
+    HistoryEntry, HistoryPage, HistoryQuery, LearningBatch, LearningUsageRecord, LlmUsage, ModelStat,
     PendingVocabularyWord, PricingConfig, SuppressedCorrection, SuppressedVocabularyWord,
     UserStats, APP_VERSION,
 };
@@ -1228,6 +1228,19 @@ impl Storage {
         Ok(())
     }
 
+    pub fn load_draft(&self) -> Result<crate::models::DictationDraft> {
+        let path = self.data_dir.join("dictation_draft.json");
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(io_err(&path, e)),
+        }
+    }
+
+    pub fn save_draft(&self, draft: &crate::models::DictationDraft) -> Result<()> {
+        atomic_write(&self.data_dir.join("dictation_draft.json"), &serde_json::to_vec(draft)?)
+    }
+
     // --- history.jsonl ---
 
     pub fn append_history(&self, entry: &HistoryEntry, max_entries: usize) -> Result<()> {
@@ -1276,6 +1289,50 @@ impl Storage {
             }
         }
         Ok(out)
+    }
+
+    fn inbox_candidates(&self) -> Result<Vec<HistoryEntry>> {
+        let mut entries = self.read_all_history()?;
+        entries.retain(|entry| {
+            matches!(
+                entry.delivery,
+                Some(HistoryDelivery::Copied | HistoryDelivery::Failed)
+            )
+        });
+        Ok(entries)
+    }
+
+    fn resolved_inbox_ids(&self) -> Result<BTreeSet<String>> {
+        let path = self.data_dir.join("inbox_resolved.json");
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+            Err(err) => Err(io_err(&path, err)),
+        }
+    }
+
+    pub fn inbox_entries(&self) -> Result<Vec<HistoryEntry>> {
+        let resolved = self.resolved_inbox_ids()?;
+        let mut entries = self.inbox_candidates()?;
+        entries.retain(|entry| !resolved.contains(&entry.id));
+        entries.reverse();
+        Ok(entries)
+    }
+
+    pub fn resolve_inbox(&self, ids: &[String]) -> Result<()> {
+        let mut resolved = self.resolved_inbox_ids()?;
+        resolved.extend(ids.iter().cloned());
+        // Only persist IDs still present in the retained delivery history.
+        let retained: BTreeSet<String> = self
+            .inbox_candidates()?
+            .into_iter()
+            .map(|entry| entry.id)
+            .filter(|id| resolved.contains(id))
+            .collect();
+        atomic_write(
+            &self.data_dir.join("inbox_resolved.json"),
+            &serde_json::to_vec(&retained)?,
+        )
     }
 
     pub fn last_history_entry(&self) -> Result<Option<HistoryEntry>> {
@@ -1797,24 +1854,25 @@ impl Storage {
         stats.learning_estimated_cost_cny = 0.0;
         for stat in stats.by_model.values_mut() {
             stat.estimated_cost_cny = 0.0;
+            if stat.kind == "asr" {
+                stat.input_tokens = 0;
+                stat.output_tokens = 0;
+                stat.missing_asr_usage = 0;
+            }
         }
 
         for entry in &history {
-            let asr_provider_str = entry.asr_provider.as_str().to_string();
-            let asr_key = format!("asr:{}:{}", asr_provider_str, entry.asr_model);
-            let asr_cost = crate::pricing::resolve_asr_cost_cny(
-                &entry.asr_model,
-                entry.audio_duration_ms,
-                &entry.timestamp,
-            );
-            let asr_stat = stats.by_model.entry(asr_key).or_insert_with(|| ModelStat {
-                provider: asr_provider_str,
-                model: entry.asr_model.clone(),
-                kind: "asr".to_string(),
-                ..Default::default()
-            });
-            asr_stat.estimated_cost_cny += asr_cost;
-            stats.total_estimated_cost_cny += asr_cost;
+            if !entry.composed {
+                let asr_provider_str = entry.asr_provider.as_str().to_string();
+                let asr_key = format!("asr:{}:{}", asr_provider_str, entry.asr_model);
+                let asr_stat = stats.by_model.entry(asr_key).or_insert_with(|| ModelStat {
+                    provider: asr_provider_str,
+                    model: entry.asr_model.clone(),
+                    kind: "asr".to_string(),
+                    ..Default::default()
+                });
+                stats.total_estimated_cost_cny += asr_stat.record_asr_cost(entry);
+            }
 
             if let (Some(llm_provider), Some(llm_model)) = (&entry.llm_provider, &entry.llm_model) {
                 let llm_key = format!("llm:{}:{}", llm_provider, llm_model);
@@ -2028,8 +2086,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        // Compaction must never truncate the history we just appended to.
-        if path.ends_with("history.jsonl") {
+        // Never risk truncating saved text or the set of resolved inbox IDs.
+        if path.ends_with("history.jsonl") || path.ends_with("inbox_resolved.json") || path.ends_with("dictation_draft.json") {
             return Err(io_err(path, err));
         }
         // Fallback for transient antivirus file locks on Windows
@@ -2476,12 +2534,15 @@ mod tests {
         let pricing = PricingConfig::default();
 
         let e1 = HistoryEntry {
+            delivery: None,
+            composed: false,
             id: "h1".into(),
             timestamp: "2026-12-14T10:00:00+08:00".into(),
             target_app: "windowsterminal.exe".into(),
             audio_duration_ms: 3000,
             asr_provider: AsrProviderKind::AliyunRealtime,
             asr_model: "qwen3-asr-flash-realtime".into(),
+            asr_usage: None,
             asr_latency_ms: 350,
             raw_text: "呃跑一下 cargo test".into(),
             polished: true,
@@ -2494,12 +2555,15 @@ mod tests {
             asr_fallback_note: None,
         };
         let e2 = HistoryEntry {
+            delivery: None,
+            composed: false,
             id: "h2".into(),
             timestamp: "2026-12-14T10:05:00+08:00".into(),
             target_app: "weixin.exe".into(),
             audio_duration_ms: 2000,
             asr_provider: AsrProviderKind::DeepseekAsr,
             asr_model: "deepseek-asr".into(),
+            asr_usage: None,
             asr_latency_ms: 480,
             raw_text: "晚上吃啥".into(),
             polished: false,
@@ -2711,12 +2775,15 @@ mod tests {
             reasoning: 0,
         };
         let e_peak = HistoryEntry {
+            delivery: None,
+            composed: false,
             id: "p1".into(),
             timestamp: "2026-12-15T10:00:00+08:00".into(),
             target_app: "antigravity.exe".into(),
             audio_duration_ms: 3_600_000, // 1 hour qwen3-asr-flash-realtime = ¥1.188
             asr_provider: AsrProviderKind::AliyunRealtime,
             asr_model: "qwen3-asr-flash-realtime".into(),
+            asr_usage: None,
             asr_latency_ms: 380,
             raw_text: "test".into(),
             polished: true,
@@ -2729,12 +2796,15 @@ mod tests {
             asr_fallback_note: None,
         };
         let e_offpeak = HistoryEntry {
+            delivery: None,
+            composed: false,
             id: "p2".into(),
             timestamp: "2026-12-15T20:00:00+08:00".into(),
             target_app: "antigravity.exe".into(),
             audio_duration_ms: 3_600_000, // 1 hour deepseek-asr = ¥0.39
             asr_provider: AsrProviderKind::DeepseekAsr,
             asr_model: "deepseek-asr".into(),
+            asr_usage: None,
             asr_latency_ms: 420,
             raw_text: "test".into(),
             polished: true,
@@ -3167,12 +3237,15 @@ mod tests {
             .unwrap();
 
         let clean_entry = HistoryEntry {
+            delivery: None,
+            composed: false,
             id: "clean-1".into(),
             timestamp: "2026-12-26T00:47:54+08:00".into(),
             target_app: "code.exe".into(),
             audio_duration_ms: 5_000,
             asr_provider: AsrProviderKind::AliyunRealtime,
             asr_model: "qwen3-asr-flash-realtime".into(),
+            asr_usage: None,
             asr_latency_ms: 180,
             raw_text: "换成 Kubernetes 的 docker compose 去调用。".into(),
             polished: true,

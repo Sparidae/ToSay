@@ -1201,6 +1201,7 @@ mod tests {
             latency_ms: 0,
             provider: AsrProviderKind::AliyunRealtime,
             model: cfg.asr.aliyun.realtime_model.clone(),
+            usage: None,
             fallback_from: None,
         };
         let audio = CapturedAudio {

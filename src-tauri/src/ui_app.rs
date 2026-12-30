@@ -115,6 +115,10 @@ pub fn run_ui() {
             undo_learning,
             get_stats,
             get_history,
+            get_inbox,
+            resolve_inbox,
+            get_draft,
+            draft_action,
             delete_history_entry,
             get_failed_recordings,
             get_failed_recording_audio,
@@ -176,6 +180,9 @@ async fn run_ipc_event_bridge(
                 }
                 IpcEvent::PhaseChanged { .. } => {
                     // Refresh status via event on phase transitions when needed
+                }
+                IpcEvent::DraftChanged { draft } => {
+                    let _ = h.emit("tosay://draft-changed", draft);
                 }
                 IpcEvent::HistoryAdded { entry, pasted } => {
                     let _ = h.emit(EVENT_HISTORY_ADDED, RetryFailedResult { entry, pasted });
@@ -687,6 +694,34 @@ async fn get_stats(state: State<'_, UiState>) -> Result<UserStats, String> {
 }
 
 #[tauri::command]
+async fn get_inbox(state: State<'_, UiState>) -> Result<Vec<HistoryEntry>, String> {
+    state.storage.inbox_entries().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resolve_inbox(state: State<'_, UiState>, ids: Vec<String>) -> Result<(), String> {
+    state.storage.resolve_inbox(&ids).map_err(|e| e.to_string())
+}
+
+async fn request_draft(req: IpcRequest) -> Result<crate::models::DictationDraft, String> {
+    match ipc::send_request(&req).await {
+        Ok(IpcResponse::Draft { draft }) => Ok(draft),
+        Ok(IpcResponse::Error { message }) => Err(message),
+        _ => Err("无法连接 ToSay 后台，请先启动应用".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_draft() -> Result<crate::models::DictationDraft, String> {
+    request_draft(IpcRequest::GetDraft).await
+}
+
+#[tauri::command]
+async fn draft_action(action: crate::models::DraftAction) -> Result<crate::models::DictationDraft, String> {
+    request_draft(IpcRequest::DraftAction { action }).await
+}
+
+#[tauri::command]
 async fn get_history(
     state: State<'_, UiState>,
     query: HistoryQuery,
@@ -747,7 +782,7 @@ async fn retry_failed_recording(
     })
     .await
     {
-        Ok(IpcResponse::RetryResult { result }) => return Ok(result),
+        Ok(IpcResponse::RetryResult { result }) => return Ok(*result),
         Ok(IpcResponse::Error { message }) => return Err(message),
         Ok(_) => return Err("后台守护进程返回异常响应".to_string()),
         Err(_) => {
@@ -855,12 +890,15 @@ async fn retry_failed_recording(
     };
 
     let entry = HistoryEntry {
+        delivery: Some(crate::models::HistoryDelivery::Copied),
+        composed: false,
         id: uuid::Uuid::new_v4().to_string(),
         timestamp: Local::now().to_rfc3339(),
         target_app: meta.target_app,
         audio_duration_ms: captured.duration_ms,
         asr_provider: asr_res.provider,
         asr_model: asr_res.model,
+        asr_usage: asr_res.usage,
         asr_latency_ms: asr_res.latency_ms,
         raw_text: asr_res.raw_text,
         polished,

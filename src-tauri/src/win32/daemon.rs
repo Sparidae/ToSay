@@ -1,3 +1,6 @@
+mod draft;
+use draft::DraftSession;
+use crate::models::{DraftAction, HistoryDelivery};
 use crate::asr::AsrSession;
 use crate::audio::{ArmedRecording, ArmedStart, CaptureError, CaptureResult, WarmMicManager};
 use crate::ipc::{self, IpcEvent, IpcRequest, IpcResponse};
@@ -10,30 +13,62 @@ use crate::models::{
 use crate::storage::{self, Storage};
 use crate::win32::hotkey::{phase_to_u8, HotkeyAction, HotkeyEngine};
 use crate::win32::inject;
-use crate::win32::overlay::{asr_provider_overlay_label, OverlayAction, OverlayHandle, OverlayState};
+use crate::win32::overlay::{
+    asr_provider_overlay_label, OverlayAction, OverlayHandle, OverlayState, PendingCapsule,
+    PendingStage,
+};
 use crate::win32::tray::{self, DaemonSingleInstanceGuard, TrayCommand, TrayHandle, TraySnapshot};
 use crate::win32::watcher;
 use chrono::Local;
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
-/// Pure, unit-testable state machine governing the dictation lifecycle:
-/// `Idle -> Recording -> Transcribing -> Polishing -> Injecting -> Idle`.
-///
-/// Every error or cancellation path strictly returns the phase to `Idle` and bumps `epoch`
-/// so the low-level hotkey hook can never get stuck in a stale state.
+/// The microphone has one owner. Stopped recordings keep their original position until
+/// their paste (including clipboard restoration) finishes or the segment is discarded.
+#[derive(Debug)]
+struct PendingDictation {
+    id: u64,
+    started_at: Instant,
+    stage: PendingStage,
+    cancel: CancellationToken,
+    use_raw: CancellationToken,
+    output: Option<DictationOutput>,
+}
+
+#[derive(Debug)]
+struct DictationOutput {
+    audio_duration_ms: u64,
+    asr: AsrResult,
+    llm: Option<LlmResult>,
+    asr_fallback_note: Option<String>,
+    target: inject::TargetWindowInfo,
+}
+
+impl DictationOutput {
+    // Recheck under the queue lock so a simultaneous completion never beats a requested skip.
+    fn select_raw(&mut self) {
+        if let Some(llm) = self.llm.as_mut() {
+            llm.final_text.clone_from(&self.asr.raw_text);
+            llm.polished = false;
+            llm.fallback_reason = Some("已跳过润色".into());
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DictationStateMachine {
     phase: DaemonPhase,
     next_session_id: u64,
     active_session_id: Option<u64>,
     epoch: u64,
+    pending: VecDeque<PendingDictation>,
+    retry_raw: Option<CancellationToken>,
 }
 
 impl Default for DictationStateMachine {
@@ -49,11 +84,79 @@ impl DictationStateMachine {
             next_session_id: 1,
             active_session_id: None,
             epoch: 0,
+            pending: VecDeque::new(),
+            retry_raw: None,
         }
     }
 
     pub fn phase(&self) -> DaemonPhase {
-        self.phase
+        if self.phase != DaemonPhase::Idle {
+            return self.phase;
+        }
+        if self.polishing_id().is_some() {
+            DaemonPhase::Polishing
+        } else if self.transcribing_id().is_some() {
+            DaemonPhase::Transcribing
+        } else if !self.pending.is_empty() {
+            DaemonPhase::Injecting
+        } else {
+            DaemonPhase::Idle
+        }
+    }
+
+    fn polishing_id(&self) -> Option<u64> {
+        self.pending.iter().find(|job| {
+            matches!(job.stage, PendingStage::Polishing(_)) && !job.use_raw.is_cancelled()
+        }).map(|job| job.id)
+    }
+
+    fn transcribing_id(&self) -> Option<u64> {
+        self.pending.iter().find(|job| matches!(job.stage, PendingStage::Transcribing(_)))
+            .map(|job| job.id)
+    }
+
+    fn enqueue(&mut self, id: u64, provider: AsrProviderKind, cancel: CancellationToken) -> CancellationToken {
+        self.finish_session(id);
+        let use_raw = cancel.child_token();
+        self.pending.push_back(PendingDictation {
+            id,
+            started_at: Instant::now(),
+            stage: PendingStage::Transcribing(asr_provider_overlay_label(provider)),
+            use_raw: use_raw.clone(),
+            cancel,
+            output: None,
+        });
+        use_raw
+    }
+
+    fn use_raw(&self, id: u64) {
+        if let Some(job) = self.pending.iter().find(|job| job.id == id
+            && matches!(job.stage, PendingStage::Polishing(_) | PendingStage::Ready)) {
+            job.use_raw.cancel();
+        }
+    }
+
+    fn take_ready(&mut self) -> Option<(u64, DictationOutput, CancellationToken)> {
+        if self.active_session_id.is_some() {
+            return None;
+        }
+        let job = self.pending.front_mut()?;
+        let mut output = job.output.take()?;
+        if job.use_raw.is_cancelled() {
+            output.select_raw();
+        }
+        job.stage = PendingStage::Injecting;
+        Some((job.id, output, job.cancel.clone()))
+    }
+
+    fn remove_pending(&mut self, id: u64) -> bool {
+        let Some(i) = self.pending.iter().position(|job| job.id == id) else {
+            return false;
+        };
+        if let Some(job) = self.pending.remove(i) {
+            job.cancel.cancel();
+        }
+        true
     }
 
     pub fn active_session_id(&self) -> Option<u64> {
@@ -86,7 +189,7 @@ impl DictationStateMachine {
 
     /// Starts a recovery transcription session for a previously failed recording (skips Recording).
     pub fn start_retrying(&mut self) -> Option<u64> {
-        if !matches!(self.phase, DaemonPhase::Idle | DaemonPhase::Error) {
+        if !matches!(self.phase(), DaemonPhase::Idle | DaemonPhase::Error) {
             return None;
         }
         let id = self.next_session_id;
@@ -116,30 +219,31 @@ impl DictationStateMachine {
         }
     }
 
-    /// Completes a session normally and resets cleanly to `Idle`.
+    /// Releases the foreground slot. Submitted segments keep their own state.
     pub fn finish_session(&mut self, session_id: u64) -> bool {
         if self.active_session_id != Some(session_id) {
             return false;
         }
         self.active_session_id = None;
         self.phase = DaemonPhase::Idle;
+        self.retry_raw = None;
         self.epoch = self.epoch.saturating_add(1);
         true
     }
 
-    /// Aborts a session due to error or silence/short guard; ALWAYS returns cleanly to `Idle`.
+    /// Aborts only the named foreground session without touching older segments.
     pub fn abort_session(&mut self, session_id: u64) -> bool {
         if self.active_session_id != Some(session_id) {
             return false;
         }
         self.active_session_id = None;
         self.phase = DaemonPhase::Idle;
+        self.retry_raw = None;
         self.epoch = self.epoch.saturating_add(1);
         true
     }
 
-    /// Cancels any active cancellable session (`Recording | Transcribing | Polishing`),
-    /// returning the cancelled session ID and resetting immediately to `Idle`.
+    /// Cancels the foreground mic or an exclusive recovery. Normal background jobs use IDs.
     pub fn cancel_active(&mut self) -> Option<u64> {
         if !matches!(
             self.phase,
@@ -149,6 +253,7 @@ impl DictationStateMachine {
         }
         let id = self.active_session_id.take();
         self.phase = DaemonPhase::Idle;
+        self.retry_raw = None;
         self.epoch = self.epoch.saturating_add(1);
         id
     }
@@ -181,6 +286,7 @@ struct ActiveSession {
     force_raw: bool,
     asr_provider: AsrProviderKind,
     cancel: CancellationToken,
+    target: inject::TargetWindowInfo,
     capture: Option<ArmedRecording>,
     asr: Option<AsrSession>,
     level_task: Option<tokio::task::JoinHandle<()>>,
@@ -195,6 +301,11 @@ struct DaemonCtx {
     mic_manager: WarmMicManager,
     phase_atomic: Arc<AtomicU8>,
     epoch_atomic: Arc<AtomicU64>,
+    background_id: Arc<AtomicU64>,
+    transcribing_id: Arc<AtomicU64>,
+    output_ready: Notify,
+    draft: Mutex<DraftSession>,
+    draft_armed: Arc<AtomicBool>,
     event_tx: broadcast::Sender<IpcEvent>,
     overlay: OverlayHandle,
     hotkey: Option<HotkeyEngine>,
@@ -266,11 +377,131 @@ pub fn format_learning_summary(
     }
 }
 
+/// A user request to skip polishing leaves the recognition and its place in line intact.
+async fn polish_or_raw(
+    asr: &AsrResult,
+    config: &AppConfig,
+    use_raw: CancellationToken,
+    polish: impl std::future::Future<Output = LlmResult>,
+) -> LlmResult {
+    let start = Instant::now();
+    tokio::select! {
+        biased;
+        _ = use_raw.cancelled() => LlmResult {
+            final_text: asr.raw_text.clone(),
+            polished: false,
+            latency_ms: start.elapsed().as_millis() as u64,
+            usage: None,
+            fallback_reason: Some("已跳过润色".into()),
+            provider: config.llm.provider_preset.clone(),
+            model: config.llm.model.clone(),
+        },
+        result = polish => result,
+    }
+}
+
+fn apply_input_preference(cfg: &mut AppConfig, app: &str, prompt: &mut String, words: &mut Vec<String>) {
+    if let Some(pref) = cfg.app_preferences.get(&app.to_lowercase()) {
+        if let Some(enabled) = pref.polish {
+            cfg.llm.enabled = enabled;
+        }
+        if !pref.model.trim().is_empty() {
+            cfg.llm.model = pref.model.trim().to_owned();
+        }
+        if !pref.prompt.trim().is_empty() {
+            *prompt = pref.prompt.trim().to_owned();
+        }
+        extend_app_vocabulary(words, &pref.vocabulary);
+    }
+}
+
+fn extend_app_vocabulary(words: &mut Vec<String>, extra: &[String]) {
+    for word in extra.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !words.iter().any(|existing| existing == word) {
+            words.push(word.to_owned());
+        }
+    }
+}
+
 impl DaemonCtx {
     fn sync_phase_atomics(&self, sm: &DictationStateMachine) {
-        self.phase_atomic
-            .store(phase_to_u8(sm.phase()), Ordering::Release);
+        let phase = sm.phase();
+        let raw_id = sm.polishing_id();
+        let cancel_id = (phase == DaemonPhase::Transcribing)
+            .then(|| sm.transcribing_id()).flatten();
+        self.transcribing_id.store(cancel_id.unwrap_or(0), Ordering::Release);
+        self.background_id.store(raw_id.unwrap_or(0), Ordering::Release);
+        self.phase_atomic.store(phase_to_u8(phase), Ordering::Release);
         self.epoch_atomic.store(sm.epoch(), Ordering::Release);
+
+        let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
+        let keys = &rt.config.hotkey;
+        let shift_esc = crate::win32::hotkey::can_use_shift_esc(keys);
+        let cancel = keys.cancel.trim();
+        let shift_in_use = phase == DaemonPhase::Recording && {
+            let active = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
+            let spec = if active.as_ref().is_some_and(|session| session.force_raw) {
+                keys.raw_asr.as_deref().unwrap_or_default()
+            } else {
+                &keys.primary
+            };
+            crate::win32::hotkey::parse_hotkey(spec).is_some_and(|key| key.modifiers.shift.is_some())
+        };
+        let rows = sm.pending.iter().map(|job| {
+            let hint = if Some(job.id) == raw_id {
+                if phase != DaemonPhase::Recording && !cancel.is_empty() {
+                    format!("{cancel} 原文")
+                } else if shift_esc && shift_in_use {
+                    "另按 Shift+Esc 原文".to_string()
+                } else if shift_esc {
+                    "Shift+Esc 原文".to_string()
+                } else {
+                    String::new()
+                }
+            } else if Some(job.id) == cancel_id && !cancel.is_empty() {
+                format!("{cancel} 取消")
+            } else {
+                String::new()
+            };
+            PendingCapsule {
+                id: job.id,
+                stage: job.stage.clone(),
+                started_at: job.started_at,
+                hint,
+            }
+        }).collect();
+        drop(rt);
+        self.overlay.set_pending(rows);
+        if sm.active_session_id.is_none() && sm.pending.front().is_some_and(|job| job.output.is_some()) {
+            self.output_ready.notify_one();
+        }
+    }
+
+    fn update_pending(&self, id: u64, change: impl FnOnce(&mut PendingDictation)) {
+        let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(job) = sm.pending.iter_mut().find(|job| job.id == id) else {
+            return;
+        };
+        change(job);
+        self.sync_phase_atomics(&sm);
+        drop(sm);
+        self.publish_status_and_tray(None);
+    }
+
+    fn start_ready_output(self: &Arc<Self>) {
+        let (session_id, output, cancel) = {
+            let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(next) = sm.take_ready() else { return };
+            self.sync_phase_atomics(&sm);
+            next
+        };
+        let ctx = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = ctx.finalize_and_inject_result(
+                session_id, output.audio_duration_ms, output.asr, output.llm,
+                output.asr_fallback_note, output.target, None, &cancel,
+            ).await;
+        });
     }
 
     fn current_phase(&self) -> DaemonPhase {
@@ -305,9 +536,11 @@ impl DaemonCtx {
 
     fn build_tray_snapshot(&self) -> TraySnapshot {
         let phase = self.current_phase();
+        let collecting = self.collecting();
         let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
         let (today_chars, today_recordings) = rt.stats.today_summary();
         TraySnapshot {
+            collecting,
             phase,
             asr_ready: rt.config.has_ready_asr(),
             today_chars,
@@ -462,6 +695,9 @@ impl DaemonCtx {
             self.mic_manager.release_if_warm();
         }
         if hotkey_changed {
+            self.overlay.set_cancel_key(new_config.hotkey.cancel.clone());
+            let sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+            self.sync_phase_atomics(&sm);
             if let Some(ref hk) = self.hotkey {
                 hk.update_config(new_config.hotkey.clone());
             }
@@ -723,19 +959,34 @@ impl DaemonCtx {
             return Err("识别结果为空".into());
         }
 
-        // Transition to Injecting
-        {
+        // Only the queue head can own the clipboard. Recovery uses the exclusive foreground.
+        let queued = {
             let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
-            if !sm.enter_injecting(session_id) {
+            let queued = sm.pending.front().is_some_and(|job| {
+                job.id == session_id && matches!(job.stage, PendingStage::Injecting)
+            });
+            if !queued && !sm.enter_injecting(session_id) {
                 return Err("识别已取消".into());
             }
             self.sync_phase_atomics(&sm);
-        }
+            queued
+        };
         self.publish_status_and_tray(None);
 
+        let collecting = queued && self.collecting();
         let is_clipboard_only = clipboard_only_target_app.is_some();
+        let (copy_only, disable_learning) = {
+            let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
+            rt.config.app_preferences.get(&target.process_name.to_lowercase())
+                .map(|p| (p.copy_only, p.disable_learning)).unwrap_or_default()
+        };
+        self.cancel_post_paste_watcher();
         let text_to_inject = final_text.clone();
-        let inject_outcome = if let Some(orig_app) = clipboard_only_target_app {
+        let target_app = target.process_name.clone();
+        let inject_outcome = if collecting {
+            self.append_segment(&asr_res.raw_text, &final_text);
+            inject::InjectResult { outcome: InjectOutcome::Draft, target_app, target_hwnd: 0 }
+        } else if let Some(orig_app) = clipboard_only_target_app {
             match tokio::task::spawn_blocking(move || inject::write_clipboard_text(&text_to_inject))
                 .await
             {
@@ -758,21 +1009,32 @@ impl DaemonCtx {
             }
         } else {
             match tokio::task::spawn_blocking(move || {
-                inject::inject_text(&text_to_inject, &injection_cfg, target)
+                if copy_only {
+                    inject::write_clipboard_text(&text_to_inject).map(|_| inject::InjectResult {
+                        outcome: InjectOutcome::CopiedElevatedFallback,
+                        target_app: target.process_name,
+                        target_hwnd: 0,
+                    })
+                } else {
+                    inject::inject_text(&text_to_inject, &injection_cfg, target)
+                }
             })
             .await
+            .unwrap_or_else(|err| Err(err.to_string()))
             {
-                Ok(Ok(res)) => res,
-                Ok(Err(err)) => {
-                    let clean_err = sanitize_error_message(&err);
-                    tracing::error!("Text injection failed: {clean_err}");
-                    self.abort_session_clean(session_id, Some("粘贴失败，请重试".to_string()), true);
-                    return Err("粘贴失败".into());
-                }
-                Err(join_err) => {
-                    tracing::error!("Text injection task panicked: {join_err}");
-                    self.abort_session_clean(session_id, Some("粘贴失败，请重试".to_string()), true);
-                    return Err("粘贴失败".into());
+                Ok(res) => res,
+                Err(message) => {
+                    let err = sanitize_error_message(&message);
+                    tracing::error!("Text injection failed: {err}");
+                    if !queued {
+                        self.abort_session_clean(session_id, Some("粘贴失败，请重试".into()), true);
+                        return Err("粘贴失败".into());
+                    }
+                    inject::InjectResult {
+                        outcome: InjectOutcome::Failed,
+                        target_app,
+                        target_hwnd: 0,
+                    }
                 }
             }
         };
@@ -784,12 +1046,20 @@ impl DaemonCtx {
             .saturating_add(llm_latency_ms.unwrap_or(0));
 
         let entry = HistoryEntry {
+            delivery: Some(match inject_outcome.outcome {
+                InjectOutcome::Pasted => HistoryDelivery::Pasted,
+                InjectOutcome::Draft => HistoryDelivery::Draft,
+                InjectOutcome::CopiedElevatedFallback => HistoryDelivery::Copied,
+                InjectOutcome::Failed | InjectOutcome::SkippedEmpty => HistoryDelivery::Failed,
+            }),
+            composed: false,
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: Local::now().to_rfc3339(),
             target_app: inject_outcome.target_app,
             audio_duration_ms,
             asr_provider: asr_res.provider,
             asr_model: asr_res.model,
+            asr_usage: asr_res.usage,
             asr_latency_ms: asr_res.latency_ms,
             raw_text: asr_res.raw_text,
             polished,
@@ -813,7 +1083,9 @@ impl DaemonCtx {
             Ok(stats) => stats,
             Err(err) => {
                 tracing::error!("Failed saving history: {err}");
-                let message = if pasted {
+                let message = if collecting {
+                    "已加入合稿，历史保存失败"
+                } else if pasted {
                     "已发送粘贴指令，历史保存失败"
                 } else {
                     "已复制，历史保存失败"
@@ -833,27 +1105,31 @@ impl DaemonCtx {
             }
         }
 
-        // Complete state machine -> Idle
-        {
+        // Hold the queue position through history persistence as well as the clipboard write.
+        let can_learn = {
             let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
-            sm.finish_session(session_id);
-            self.sync_phase_atomics(&sm);
-        }
-        {
-            let mut active = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
-            if active.as_ref().map(|a| a.session_id) == Some(session_id) {
-                *active = None;
+            if queued {
+                sm.remove_pending(session_id);
+            } else {
+                let mut active = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
+                if active.as_ref().map(|a| a.session_id) == Some(session_id) {
+                    *active = None;
+                }
+                sm.finish_session(session_id);
+                self.overlay.set_polish_tokens(0);
+                self.overlay.hide();
             }
-        }
+            self.sync_phase_atomics(&sm);
+            sm.phase() == DaemonPhase::Idle
+        };
 
-        self.overlay.set_polish_tokens(0);
         match inject_outcome.outcome {
             InjectOutcome::CopiedElevatedFallback => {
                 self.play_cue(SoundCue::Success);
                 let msg = if is_clipboard_only {
                     "补救成功，已复制到剪贴板 (Ctrl+V)".to_string()
                 } else {
-                    "已复制，请手动 Ctrl+V".to_string()
+                    "未自动粘贴 · 可从收件箱取回".to_string()
                 };
                 self.overlay.set_state(OverlayState::ToastSuccess {
                     text: msg,
@@ -862,17 +1138,19 @@ impl DaemonCtx {
             }
             InjectOutcome::Pasted => {
                 self.play_cue(SoundCue::Success);
-                if fallback_reason.is_some() {
+                if fallback_reason.is_some() && fallback_reason.as_deref() != Some("已跳过润色") {
                     self.overlay.set_state(OverlayState::ToastInfo {
-                        text: "润色异常，已上屏原文".to_string(),
+                        text: if fallback_reason.as_deref().is_some_and(|s| s.contains("首字")) {
+                            "等待超时 · 已上屏原文".into()
+                        } else {
+                            "润色异常，已上屏原文".into()
+                        },
                         duration_ms: 2000,
                     });
-                } else {
-                    self.overlay.hide();
                 }
 
                 // Sub-pipeline B: launch lightweight UIA post-paste edit watcher if enabled.
-                if correction_cfg.auto_learn_enabled {
+                if can_learn && !disable_learning && correction_cfg.auto_learn_enabled {
                     let triggered_rules = if correction_cfg.apply_enabled && !rules_snapshot.is_empty()
                     {
                         crate::llm::detect_triggered_correction_rules(
@@ -890,8 +1168,14 @@ impl DaemonCtx {
                     );
                 }
             }
-            InjectOutcome::SkippedEmpty => {
-                self.overlay.hide();
+            InjectOutcome::SkippedEmpty => {}
+            InjectOutcome::Draft => self.play_cue(SoundCue::Success),
+            InjectOutcome::Failed => {
+                self.play_cue(SoundCue::Error);
+                self.overlay.set_state(OverlayState::ToastError {
+                    text: "粘贴失败 · 已保存到收件箱".into(),
+                    duration_ms: 3000,
+                });
             }
         }
 
@@ -1391,19 +1675,17 @@ impl DaemonCtx {
             self.cleanup_active_session_resources(s);
         }
 
-        let transitioned = {
+        {
             let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
-            let ok = sm.abort_session(session_id);
+            if sm.abort_session(session_id) {
+                self.overlay.set_audio_level(0.0);
+                self.overlay.set_polish_tokens(0);
+                self.overlay.hide();
+            } else if !sm.remove_pending(session_id) {
+                return;
+            }
             self.sync_phase_atomics(&sm);
-            ok
-        };
-
-        if !transitioned {
-            return;
         }
-
-        self.overlay.set_audio_level(0.0);
-        self.overlay.set_polish_tokens(0);
 
         if let Some(ref msg) = error_toast {
             if let Ok(mut rt) = self.runtime.write() {
@@ -1416,8 +1698,6 @@ impl DaemonCtx {
                 text: msg.clone(),
                 duration_ms: 2800,
             });
-        } else {
-            self.overlay.hide();
         }
 
         self.publish_status_and_tray(error_toast);
@@ -1442,19 +1722,17 @@ impl DaemonCtx {
             self.cleanup_active_session_resources(s);
         }
 
-        let transitioned = {
+        {
             let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
-            let ok = sm.abort_session(session_id);
+            if sm.abort_session(session_id) {
+                self.overlay.set_audio_level(0.0);
+                self.overlay.set_polish_tokens(0);
+                self.overlay.hide();
+            } else if !sm.remove_pending(session_id) {
+                return;
+            }
             self.sync_phase_atomics(&sm);
-            ok
-        };
-
-        if !transitioned {
-            return;
         }
-
-        self.overlay.set_audio_level(0.0);
-        self.overlay.set_polish_tokens(0);
 
         if let Ok(mut rt) = self.runtime.write() {
             rt.last_error = Some(full_error.to_string());
@@ -1463,13 +1741,12 @@ impl DaemonCtx {
         if show_overlay_toast {
             self.play_cue(SoundCue::Error);
             let secs = rec.audio_duration_ms as f64 / 1000.0;
-            self.overlay.set_state(OverlayState::ToastFailedRecording {
-                id: rec.id.clone(),
-                text: format!("识别失败 · 已暂存 {secs:.1}s 录音"),
-                duration_ms: 8_000,
+            let text = format!("识别失败 · 已暂存 {secs:.1}s 录音");
+            self.overlay.set_state(if self.current_phase() == DaemonPhase::Idle {
+                OverlayState::ToastFailedRecording { id: rec.id.clone(), text, duration_ms: 8_000 }
+            } else {
+                OverlayState::ToastInfo { text, duration_ms: 2800 }
             });
-        } else {
-            self.overlay.hide();
         }
 
         self.publish_status_and_tray(Some(full_error.to_string()));
@@ -1498,16 +1775,7 @@ impl DaemonCtx {
             }
         };
 
-        let session_id = {
-            let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(sid) = sm.start_retrying() else {
-                return Err("当前正在录音或识别中，请稍后再试".to_string());
-            };
-            self.sync_phase_atomics(&sm);
-            sid
-        };
-
-        let (cfg_snapshot, prompt_snapshot, vocab_snapshot, rules_snapshot, saved_hwnd) = {
+        let (mut cfg_snapshot, mut prompt_snapshot, mut vocab_snapshot, rules_snapshot, saved_hwnd) = {
             let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
             (
                 rt.config.clone(),
@@ -1519,28 +1787,37 @@ impl DaemonCtx {
         };
 
         let session_cancel = CancellationToken::new();
+        apply_input_preference(&mut cfg_snapshot, &meta.target_app, &mut prompt_snapshot, &mut vocab_snapshot);
         let initial_provider = provider_override
             .unwrap_or(cfg_snapshot.asr.active_provider)
             .as_batch_provider();
-        {
-            let mut active = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
-            *active = Some(ActiveSession {
-                session_id,
+        let session_id = {
+            let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+            if self.composing() {
+                return Err("请先完成或取消合稿".into());
+            }
+            let Some(sid) = sm.start_retrying() else {
+                return Err("请等当前口述完成后再重试".into());
+            };
+            *self.active_session.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveSession {
+                session_id: sid,
                 force_raw: meta.force_raw,
+                target: inject::TargetWindowInfo::default(),
                 asr_provider: initial_provider,
                 cancel: session_cancel.clone(),
                 capture: None,
                 asr: None,
                 level_task: None,
             });
-        }
-
-        self.overlay.set_audio_level(0.0);
-        self.overlay.set_polish_tokens(0);
-        self.overlay.set_state(OverlayState::Transcribing {
-            started_at: Instant::now(),
-            provider_label: asr_provider_overlay_label(initial_provider).to_string(),
-        });
+            self.overlay.set_audio_level(0.0);
+            self.overlay.set_polish_tokens(0);
+            self.overlay.set_state(OverlayState::Transcribing {
+                started_at: Instant::now(),
+                provider_label: asr_provider_overlay_label(initial_provider).to_string(),
+            });
+            self.sync_phase_atomics(&sm);
+            sid
+        };
         self.publish_status_and_tray(None);
 
         let ctx_for_switch = Arc::clone(self);
@@ -1551,6 +1828,10 @@ impl DaemonCtx {
             provider_override,
             session_cancel.clone(),
             move |provider| {
+                let sm = ctx_for_switch.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+                if sm.active_session_id() != Some(session_id) {
+                    return;
+                }
                 ctx_for_switch.overlay.set_state(OverlayState::Transcribing {
                     started_at: Instant::now(),
                     provider_label: asr_provider_overlay_label(provider).to_string(),
@@ -1607,14 +1888,20 @@ impl DaemonCtx {
             return Err(msg);
         }
 
-        let should_polish = !meta.force_raw
+        let should_polish = !self.collecting() && !meta.force_raw
             && cfg_snapshot.llm.enabled
             && asr_res.raw_text.trim().chars().count() >= cfg_snapshot.llm.min_chars;
 
         let llm_res = if should_polish {
+            let use_raw = session_cancel.child_token();
             let entered = {
                 let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
                 let ok = sm.enter_polishing(session_id);
+                if ok {
+                    sm.retry_raw = Some(use_raw.clone());
+                    self.overlay.set_polish_tokens(0);
+                    self.overlay.set_state(OverlayState::Polishing { started_at: Instant::now() });
+                }
                 self.sync_phase_atomics(&sm);
                 ok
             };
@@ -1623,14 +1910,10 @@ impl DaemonCtx {
                 return Err("识别已取消".to_string());
             }
 
-            self.overlay.set_polish_tokens(0);
-            self.overlay.set_state(OverlayState::Polishing {
-                started_at: Instant::now(),
-            });
             self.publish_status_and_tray(None);
 
             let polish_sink = self.overlay.polish_tokens_sink();
-            let res = crate::llm::polish_streaming(
+            let res = polish_or_raw(&asr_res, &cfg_snapshot, use_raw, crate::llm::polish_streaming(
                 &asr_res.raw_text,
                 &prompt_snapshot,
                 &cfg_snapshot,
@@ -1640,8 +1923,7 @@ impl DaemonCtx {
                 move |token_count| {
                     polish_sink.store(token_count, Ordering::Relaxed);
                 },
-            )
-            .await;
+            )).await;
 
             if session_cancel.is_cancelled() {
                 self.abort_session_clean(session_id, None, false);
@@ -1654,7 +1936,7 @@ impl DaemonCtx {
 
         // Focus-safety check: only auto-paste when triggered from non-activating overlay AND
         // the exact original window is still focused; otherwise copy safely to clipboard.
-        let target = if allow_auto_paste && saved_hwnd != 0 {
+        let target = if !self.collecting() && allow_auto_paste && saved_hwnd != 0 {
             tokio::task::spawn_blocking(inject::capture_foreground_window)
                 .await
                 .unwrap_or_default()
@@ -1708,10 +1990,10 @@ impl DaemonCtx {
         self: &Arc<Self>,
         session_id: u64,
         force_raw: bool,
-        cfg_snapshot: AppConfig,
-        vocab_snapshot: Vec<String>,
+        (cfg_snapshot, vocab_snapshot): (AppConfig, Vec<String>),
         session_cancel: CancellationToken,
         started: ArmedStart,
+        target: inject::TargetWindowInfo,
     ) {
         let ArmedStart {
             session: capture_session,
@@ -1779,9 +2061,17 @@ impl DaemonCtx {
                     force_raw,
                     asr_provider: cfg_snapshot.asr.active_provider,
                     cancel: session_cancel,
+                    target,
                     capture: Some(capture_session),
                     asr: Some(asr_session),
                     level_task: Some(level_task),
+                });
+                drop(active);
+                self.sync_phase_atomics(&sm);
+                // Publish readiness under the same lock as stop/cancel, never for a retired mic.
+                self.overlay.set_state(OverlayState::Recording {
+                    started_at: Instant::now(),
+                    force_raw,
                 });
             }
         }
@@ -1800,38 +2090,56 @@ impl DaemonCtx {
         if cfg_snapshot.sounds.play_start_cue {
             self.play_cue(SoundCue::Start);
         }
-        self.overlay.set_state(OverlayState::Recording {
-            started_at: Instant::now(),
-            force_raw,
-        });
         self.publish_status_and_tray(None);
         tracing::info!(
             "Session #{session_id} recording started on '{device_name}' (force_raw={force_raw}, warm={was_warm}, prepare_ms={prepare_ms}, first_frame_ms={waited_first_frame_ms})"
         );
     }
 
-    fn handle_hotkey_action(self: &Arc<Self>, action: HotkeyAction) {
+    async fn handle_hotkey_action(self: &Arc<Self>, action: HotkeyAction) {
         match action {
+            HotkeyAction::PasteDraft => self.paste_draft().await,
+            HotkeyAction::DisarmDraft => { let _ = self.change_draft(DraftAction::Cancel); }
             HotkeyAction::StartRecording { force_raw } => {
-                // Cancel any prior post-paste UIA edit watcher immediately when user starts speaking again.
+                if self.draft_armed.load(Ordering::Acquire) {
+                    let _ = self.change_draft(DraftAction::Cancel);
+                }
+                // A new utterance must not be learned as an edit to the previous one.
                 self.cancel_post_paste_watcher();
 
                 let session_id = {
                     let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.composing() {
+                        sm.epoch = sm.epoch.saturating_add(1);
+                        self.sync_phase_atomics(&sm);
+                        self.overlay.set_state(OverlayState::ToastInfo {
+                            text: "正在合稿 · 请先取消生成再继续收集".into(),
+                            duration_ms: 2400,
+                        });
+                        return;
+                    }
                     let Some(id) = sm.start_recording() else {
+                        sm.epoch = sm.epoch.saturating_add(1);
+                        self.sync_phase_atomics(&sm);
                         return;
                     };
                     self.sync_phase_atomics(&sm);
                     id
                 };
 
-                let (cfg_snapshot, vocab_snapshot) = {
+                // Pin the destination and its explicit vocabulary at the start of this utterance.
+                let target = inject::capture_foreground_window();
+                let (cfg_snapshot, mut vocab_snapshot) = {
                     let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
                     (
                         rt.config.clone(),
                         sort_vocabulary_by_hits(&rt.vocabulary, &rt.stats.vocabulary_hits),
                     )
                 };
+
+                if let Some(prefs) = cfg_snapshot.app_preferences.get(&target.process_name.to_lowercase()) {
+                    extend_app_vocabulary(&mut vocab_snapshot, &prefs.vocabulary);
+                }
 
                 if !cfg_snapshot.has_ready_asr() {
                     self.abort_session_clean(
@@ -1850,10 +2158,10 @@ impl DaemonCtx {
                     self.activate_armed_recording(
                         session_id,
                         force_raw,
-                        cfg_snapshot,
-                        vocab_snapshot,
+                        (cfg_snapshot, vocab_snapshot),
                         session_cancel,
                         warm_started,
+                        target,
                     );
                     return;
                 }
@@ -1866,6 +2174,7 @@ impl DaemonCtx {
                         session_id,
                         force_raw,
                         asr_provider: cfg_snapshot.asr.active_provider,
+                        target: target.clone(),
                         cancel: session_cancel.clone(),
                         capture: None,
                         asr: None,
@@ -1891,10 +2200,10 @@ impl DaemonCtx {
                             ctx.activate_armed_recording(
                                 session_id,
                                 force_raw,
-                                cfg_snapshot,
-                                vocab_snapshot,
+                                (cfg_snapshot, vocab_snapshot),
                                 session_cancel,
                                 cold_started,
+                                target,
                             );
                         }
                         Ok(Err(CaptureError::Cancelled)) => {
@@ -1928,17 +2237,17 @@ impl DaemonCtx {
                     let Some(id) = sm.stop_recording_to_transcribing() else {
                         return;
                     };
-                    self.sync_phase_atomics(&sm);
                     id
                 };
 
-                let (force_raw, asr_provider, session_cancel, capture_opt, asr_opt, level_task_opt) = {
+                let (force_raw, asr_provider, session_cancel, initial_target, capture_opt, asr_opt, level_task_opt) = {
                     let mut active = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
                     match active.as_mut() {
                         Some(a) if a.session_id == session_id => (
                             a.force_raw,
                             a.asr_provider,
                             a.cancel.clone(),
+                            a.target.clone(),
                             a.capture.take(),
                             a.asr.take(),
                             a.level_task.take(),
@@ -1968,32 +2277,29 @@ impl DaemonCtx {
                     .map(|rt| rt.config.audio.clone())
                     .unwrap_or_default();
 
+                let use_raw = {
+                    let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+                    self.active_session.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let skip = sm.enqueue(session_id, asr_provider, session_cancel.clone());
+                    self.sync_phase_atomics(&sm);
+                    self.overlay.hide();
+                    skip
+                };
+                self.publish_status_and_tray(None);
+
+                // Serialize the WASAPI handoff only. The next hotkey can arm as soon as Stop
+                // has freed this worker; ASR and polishing continue independently afterwards.
+                let capture_res = match tokio::task::spawn_blocking(move || capture.stop(&audio_cfg)).await {
+                    Ok(captured) => captured,
+                    Err(err) => {
+                        asr.abort();
+                        tracing::error!("Capture stop task failed: {err}");
+                        self.abort_session_clean(session_id, Some("停止录音失败".into()), true);
+                        return;
+                    }
+                };
                 let ctx = Arc::clone(self);
                 tokio::spawn(async move {
-                    // Stop WASAPI capture off the async executor; transitions into warm standby when
-                    // `retain_mic_idle_secs > 0`, or releases the mic immediately when `0`.
-                    // Keep the stop-time window for both normal paste and failure recovery.
-                    let (capture_res, initial_target) =
-                        match tokio::task::spawn_blocking(move || {
-                            let target = inject::capture_foreground_window();
-                            let cap = capture.stop(&audio_cfg);
-                            (cap, target)
-                        })
-                        .await
-                        {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            asr.abort();
-                            tracing::error!("Capture stop task failed: {err}");
-                            ctx.abort_session_clean(
-                                session_id,
-                                Some("停止录音失败".to_string()),
-                                true,
-                            );
-                            return;
-                        }
-                    };
-
                     if session_cancel.is_cancelled() {
                         asr.abort();
                         ctx.abort_session_clean(session_id, None, false);
@@ -2019,19 +2325,14 @@ impl DaemonCtx {
                     };
 
                     ctx.play_cue(SoundCue::Stop);
-                    ctx.overlay.set_state(OverlayState::Transcribing {
-                        started_at: Instant::now(),
-                        provider_label: asr_provider_overlay_label(asr_provider).to_string(),
-                    });
-                    ctx.publish_status_and_tray(None);
-
                     let ctx_switch = Arc::clone(&ctx);
                     let asr_res = match asr
                         .finish_with_failover(&captured, move |backup_provider| {
-                            ctx_switch.overlay.set_state(OverlayState::Transcribing {
-                                started_at: Instant::now(),
-                                provider_label: asr_provider_overlay_label(backup_provider)
-                                    .to_string(),
+                            ctx_switch.update_pending(session_id, |job| {
+                                job.stage = PendingStage::Transcribing(
+                                    asr_provider_overlay_label(backup_provider),
+                                );
+                                job.started_at = Instant::now();
                             });
                         })
                         .await
@@ -2055,13 +2356,13 @@ impl DaemonCtx {
                             match ctx.storage.save_failed_recording(
                                 &captured,
                                 &initial_target.process_name,
-                                force_raw,
+                                force_raw || ctx.collecting(),
                                 fail_err.primary_provider,
                                 fail_err.attempted_providers,
                                 &msg,
                             ) {
                                 Ok(rec) => {
-                                    if initial_target.hwnd != 0 {
+                                    if !ctx.collecting() && initial_target.hwnd != 0 {
                                         if let Ok(mut rt) = ctx.runtime.write() {
                                             rt.failed_target_hwnds
                                                 .insert(rec.id.clone(), initial_target.hwnd);
@@ -2101,7 +2402,7 @@ impl DaemonCtx {
                         )
                     });
 
-                    let (cfg_snapshot, prompt_snapshot, vocab_snapshot, rules_snapshot) = {
+                    let (mut cfg_snapshot, mut prompt_snapshot, mut vocab_snapshot, rules_snapshot) = {
                         let rt = ctx.runtime.read().unwrap_or_else(|e| e.into_inner());
                         (
                             rt.config.clone(),
@@ -2111,78 +2412,84 @@ impl DaemonCtx {
                         )
                     };
 
-                    let should_polish = !force_raw
+                    apply_input_preference(
+                        &mut cfg_snapshot, &initial_target.process_name, &mut prompt_snapshot, &mut vocab_snapshot,
+                    );
+                    let should_polish = !force_raw && !ctx.collecting()
                         && cfg_snapshot.llm.enabled
                         && asr_res.raw_text.trim().chars().count() >= cfg_snapshot.llm.min_chars;
 
+                    let duration_ms = captured.duration_ms;
+                    drop(captured);
                     let llm_res = if should_polish {
-                        let entered = {
-                            let mut sm = ctx.state_machine.lock().unwrap_or_else(|e| e.into_inner());
-                            let ok = sm.enter_polishing(session_id);
-                            ctx.sync_phase_atomics(&sm);
-                            ok
-                        };
-                        if !entered || session_cancel.is_cancelled() {
-                            return;
-                        }
-
-                        ctx.overlay.set_polish_tokens(0);
-                        ctx.overlay.set_state(OverlayState::Polishing {
-                            started_at: Instant::now(),
+                        let tokens = Arc::new(AtomicUsize::new(0));
+                        ctx.update_pending(session_id, |job| {
+                            job.started_at = Instant::now();
+                            job.stage = PendingStage::Polishing(Arc::clone(&tokens));
                         });
-                        ctx.publish_status_and_tray(None);
-
-                        let polish_sink = ctx.overlay.polish_tokens_sink();
-                        let res = crate::llm::polish_streaming(
+                        let polish = crate::llm::polish_streaming(
                             &asr_res.raw_text,
                             &prompt_snapshot,
                             &cfg_snapshot,
                             &vocab_snapshot,
                             &rules_snapshot,
                             session_cancel.clone(),
-                            move |token_count| {
-                                polish_sink.store(token_count, Ordering::Relaxed);
-                            },
-                        )
-                        .await;
-
-                        if session_cancel.is_cancelled() {
-                            ctx.abort_session_clean(session_id, None, false);
-                            return;
-                        }
-                        Some(res)
+                            move |count| tokens.store(count, Ordering::Relaxed),
+                        );
+                        Some(polish_or_raw(&asr_res, &cfg_snapshot, use_raw, polish).await)
                     } else {
                         None
                     };
 
-                    let _ = ctx
-                        .finalize_and_inject_result(
-                            session_id,
-                            captured.duration_ms,
-                            asr_res,
-                            llm_res,
+                    ctx.update_pending(session_id, |job| {
+                        job.stage = PendingStage::Ready;
+                        job.output = Some(DictationOutput {
+                            audio_duration_ms: duration_ms,
+                            asr: asr_res,
+                            llm: llm_res,
                             asr_fallback_note,
-                            initial_target,
-                            None,
-                            &session_cancel,
-                        )
-                        .await;
+                            target: initial_target,
+                        });
+                    });
                 });
             }
+            HotkeyAction::UseRaw { session_id } => {
+                let sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+                sm.use_raw(session_id);
+                self.sync_phase_atomics(&sm);
+            }
+            HotkeyAction::CancelTranscription { session_id } => {
+                let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+                if sm.transcribing_id() != Some(session_id) {
+                    return;
+                }
+                sm.remove_pending(session_id);
+                self.sync_phase_atomics(&sm);
+                drop(sm);
+                self.publish_status_and_tray(Some("已取消识别".into()));
+            }
             HotkeyAction::CancelSession => {
-                let cancelled_id = {
+                let (id, session) = {
                     let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
-                    let id = sm.cancel_active();
+                    if let Some(raw) = &sm.retry_raw {
+                        raw.cancel();
+                        return;
+                    }
+                    let Some(id) = sm.cancel_active() else { return };
+                    let session = self.active_session.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    self.overlay.hide();
                     self.sync_phase_atomics(&sm);
-                    id
+                    (id, session)
                 };
-                if let Some(session) = self.active_session.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Some(mut session) = session {
+                    let capture = session.capture.take();
                     self.cleanup_active_session_resources(session);
+                    if let Some(capture) = capture {
+                        let cfg = self.runtime.read().unwrap_or_else(|e| e.into_inner()).config.audio.clone();
+                        let _ = tokio::task::spawn_blocking(move || capture.cancel(&cfg)).await;
+                    }
                 }
-                if let Some(id) = cancelled_id {
-                    tracing::info!("Session #{id} cancelled via Esc");
-                }
-                self.overlay.hide();
+                tracing::info!("Session #{id} cancelled");
                 self.publish_status_and_tray(Some("已取消".to_string()));
             }
         }
@@ -2190,6 +2497,34 @@ impl DaemonCtx {
 
     fn handle_tray_command(self: &Arc<Self>, cmd: TrayCommand) {
         match cmd {
+            TrayCommand::ToggleDraft => {
+                let enabled = !self.collecting();
+                match self.change_draft(DraftAction::Collect { enabled }) {
+                    Err(text) => self.overlay.set_state(OverlayState::ToastError { text, duration_ms: 2600 }),
+                    Ok(_) if !enabled => self.overlay.set_state(OverlayState::ToastInfo {
+                        text: "已暂停收集 · 打开多段合稿查看".into(), duration_ms: 2500,
+                    }),
+                    Ok(_) => self.overlay.hide(),
+                }
+            }
+            TrayCommand::CopyInbox => {
+                if self.current_phase() != DaemonPhase::Idle {
+                    self.overlay.set_state(OverlayState::ToastInfo {
+                        text: "请等当前口述完成再复制".into(), duration_ms: 2200,
+                    });
+                    return;
+                }
+                let result = self.storage.inbox_entries().map_err(|e| e.to_string()).and_then(|items| {
+                    if items.is_empty() { return Ok("没有待取回的内容".to_string()); }
+                    let text = items.iter().rev().map(|e| e.final_text.as_str()).collect::<Vec<_>>().join("\n");
+                    inject::write_clipboard_text(&text)?;
+                    Ok(format!("已按顺序复制 {} 条未上屏内容", items.len()))
+                });
+                self.overlay.set_state(match result {
+                    Ok(text) => OverlayState::ToastInfo { text, duration_ms: 2000 },
+                    Err(_) => OverlayState::ToastError { text: "复制失败 · 内容仍在收件箱".into(), duration_ms: 2600 },
+                });
+            }
             TrayCommand::OpenUi => {
                 if let Err(err) = tray::spawn_ui_process() {
                     tracing::warn!("Failed opening UI: {err}");
@@ -2200,6 +2535,13 @@ impl DaemonCtx {
                 }
             }
             TrayCommand::ApplyPendingUpdate => {
+                if self.current_phase() != DaemonPhase::Idle {
+                    self.overlay.set_state(OverlayState::ToastInfo {
+                        text: "请等口述完成后再更新".into(),
+                        duration_ms: 2200,
+                    });
+                    return;
+                }
                 match crate::updater::spawn_apply_pending_update(false) {
                     Ok(info) => {
                         tracing::info!(
@@ -2344,6 +2686,11 @@ impl DaemonCtx {
 
     async fn handle_ipc_request(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
         match req {
+            IpcRequest::GetDraft => IpcResponse::Draft { draft: self.draft_snapshot() },
+            IpcRequest::DraftAction { action } => match self.change_draft(action) {
+                Ok(draft) => IpcResponse::Draft { draft },
+                Err(message) => IpcResponse::Error { message },
+            },
             IpcRequest::Ping => IpcResponse::Pong {
                 version: APP_VERSION.to_string(),
             },
@@ -2386,7 +2733,7 @@ impl DaemonCtx {
                     .retry_failed_recording(&id, provider, false, false)
                     .await
                 {
-                    Ok(result) => IpcResponse::RetryResult { result },
+                    Ok(result) => IpcResponse::RetryResult { result: Box::new(result) },
                     Err(message) => IpcResponse::Error { message },
                 }
             }
@@ -2414,6 +2761,9 @@ impl DaemonCtx {
                 update: self.sync_pending_update(false),
             },
             IpcRequest::ApplyPendingUpdate { reopen_ui } => {
+                if self.current_phase() != DaemonPhase::Idle {
+                    return IpcResponse::Error { message: "请等口述完成后再更新".into() };
+                }
                 match crate::updater::spawn_apply_pending_update(reopen_ui) {
                     Ok(info) => {
                         tracing::info!(
@@ -2579,6 +2929,7 @@ async fn run_daemon_async(storage: Arc<Storage>, silent: bool) -> Result<(), Str
 
     let (today_chars, today_recordings) = stats.today_summary();
     let initial_tray = TraySnapshot {
+        collecting: false,
         phase: DaemonPhase::Idle,
         asr_ready,
         today_chars,
@@ -2599,6 +2950,8 @@ async fn run_daemon_async(storage: Arc<Storage>, silent: bool) -> Result<(), Str
 
     let phase_atomic = Arc::new(AtomicU8::new(phase_to_u8(DaemonPhase::Idle)));
     let epoch_atomic = Arc::new(AtomicU64::new(0));
+    let background_id = Arc::new(AtomicU64::new(0));
+    let transcribing_id = Arc::new(AtomicU64::new(0));
     let (event_tx, _event_rx) = broadcast::channel::<IpcEvent>(64);
     let (hotkey_tx, mut hotkey_rx) = mpsc::unbounded_channel::<HotkeyAction>();
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayCommand>();
@@ -2607,7 +2960,15 @@ async fn run_daemon_async(storage: Arc<Storage>, silent: bool) -> Result<(), Str
     let (update_watch_tx, mut update_watch_rx) = mpsc::unbounded_channel::<()>();
 
     let qa_isolated = storage::is_qa_isolated();
+    let draft = DraftSession::load(&storage).unwrap_or_else(|err| {
+        tracing::error!("Could not open saved draft: {err}");
+        let mut recovered = DraftSession::default();
+        recovered.state.error = Some("无法加载之前的合稿，请先备份数据目录中的 dictation_draft.json".into());
+        recovered
+    });
+    let draft_armed = Arc::new(AtomicBool::new(false));
     let overlay = OverlayHandle::start(config.overlay.clone(), overlay_tx)?;
+    overlay.set_cancel_key(config.hotkey.cancel.clone());
     // Keep channel senders alive so receivers never close & spin in `tokio::select!`.
     let _channel_keepalive = (hotkey_tx.clone(), tray_tx.clone(), update_watch_tx.clone());
     let hotkey = if qa_isolated {
@@ -2618,6 +2979,9 @@ async fn run_daemon_async(storage: Arc<Storage>, silent: bool) -> Result<(), Str
             config.hotkey.clone(),
             Arc::clone(&phase_atomic),
             Arc::clone(&epoch_atomic),
+            Arc::clone(&background_id),
+            Arc::clone(&transcribing_id),
+            Arc::clone(&draft_armed),
             hotkey_tx,
         )?)
     };
@@ -2654,6 +3018,11 @@ async fn run_daemon_async(storage: Arc<Storage>, silent: bool) -> Result<(), Str
         mic_manager: WarmMicManager::new(),
         phase_atomic,
         epoch_atomic,
+        background_id,
+        transcribing_id,
+        output_ready: Notify::new(),
+        draft: Mutex::new(draft),
+        draft_armed,
         event_tx: event_tx.clone(),
         overlay,
         hotkey,
@@ -2752,8 +3121,9 @@ async fn run_daemon_async(storage: Arc<Storage>, silent: bool) -> Result<(), Str
                 shutdown_token.cancel();
                 break;
             }
+            _ = ctx.output_ready.notified() => ctx.start_ready_output(),
             Some(action) = hotkey_rx.recv() => {
-                ctx.handle_hotkey_action(action);
+                ctx.handle_hotkey_action(action).await;
             }
             Some(cmd) = tray_rx.recv() => {
                 ctx.handle_tray_command(cmd);
@@ -2766,7 +3136,13 @@ async fn run_daemon_async(storage: Arc<Storage>, silent: bool) -> Result<(), Str
                     OverlayAction::RetryFailedRecording { id } => {
                         let retry_ctx = Arc::clone(&ctx);
                         tokio::spawn(async move {
-                            let _ = retry_ctx.retry_failed_recording(&id, None, true, true).await;
+                            if let Err(err) = retry_ctx.retry_failed_recording(&id, None, true, true).await {
+                                if retry_ctx.current_phase() != DaemonPhase::Idle {
+                                    retry_ctx.overlay.set_state(OverlayState::ToastInfo {
+                                        text: err, duration_ms: 2500,
+                                    });
+                                }
+                            }
                         });
                     }
                 }
@@ -2806,6 +3182,9 @@ async fn run_daemon_async(storage: Arc<Storage>, silent: bool) -> Result<(), Str
     {
         let mut sm = ctx.state_machine.lock().unwrap_or_else(|e| e.into_inner());
         sm.cancel_active();
+        for job in sm.pending.drain(..) {
+            job.cancel.cancel();
+        }
         ctx.sync_phase_atomics(&sm);
     }
     let shutdown_session = ctx.active_session.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2843,6 +3222,58 @@ async fn run_daemon_async(storage: Arc<Storage>, silent: bool) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_dictation_preserves_order_and_raw_output() {
+        let mut sm = DictationStateMachine::new();
+        let provider = AsrProviderKind::AliyunRealtime;
+        let make_output = |text: &str| DictationOutput {
+            audio_duration_ms: 500,
+            asr: AsrResult {
+                raw_text: text.into(),
+                latency_ms: 1,
+                provider,
+                model: String::new(),
+                usage: None,
+                fallback_from: None,
+            },
+            llm: None,
+            asr_fallback_note: None,
+            target: inject::TargetWindowInfo::default(),
+        };
+        let first = sm.start_recording().unwrap();
+        sm.stop_recording_to_transcribing().unwrap();
+        let skip = sm.enqueue(first, provider, CancellationToken::new());
+        sm.pending[0].stage = PendingStage::Polishing(Arc::new(AtomicUsize::new(0)));
+        assert_eq!(sm.phase(), DaemonPhase::Polishing);
+
+        let second = sm.start_recording().expect("上一段润色时必须允许下一段开录");
+        sm.stop_recording_to_transcribing().unwrap();
+        sm.enqueue(second, provider, CancellationToken::new());
+        sm.pending[1].stage = PendingStage::Ready;
+        sm.pending[1].output = Some(make_output("第二段"));
+        assert!(sm.take_ready().is_none(), "后段先完成也不能抢先粘贴");
+
+        let third = sm.start_recording().unwrap();
+        sm.use_raw(first);
+        assert_eq!(sm.active_session_id(), Some(third));
+        let mut output = make_output("第一段原文");
+        output.llm = Some(polish_or_raw(
+            &output.asr, &AppConfig::default(), skip, async { panic!("已跳过的请求不得继续") },
+        ).await);
+        sm.pending[0].stage = PendingStage::Ready;
+        sm.pending[0].output = Some(output);
+        assert!(sm.take_ready().is_none());
+        assert_eq!(sm.cancel_active(), Some(third));
+        let (id, first_output, _) = sm.take_ready().unwrap();
+        assert_eq!(id, first);
+        assert_eq!(first_output.llm.unwrap().final_text, "第一段原文");
+        assert!(sm.take_ready().is_none(), "剪贴板尚未释放");
+        sm.remove_pending(id);
+        assert_eq!(sm.take_ready().unwrap().0, second);
+        sm.remove_pending(second);
+        assert_eq!(sm.phase(), DaemonPhase::Idle);
+    }
 
     #[test]
     fn happy_path_state_machine_transitions() {

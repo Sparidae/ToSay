@@ -16,6 +16,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   AppConfig,
+  AsrPriceRule,
   AsrProviderKind,
   ConnectionTestResult,
   DaemonStatus,
@@ -58,13 +59,13 @@ const ASR_PROVIDERS: AsrProviderCardDef[] = [
     kind: "aliyun_realtime",
     title: "阿里云百炼 · 实时流式",
     subtitle: "WebSocket 边录边传，松手约 400ms 出字（推荐）",
-    modelHint: "qwen3-asr-flash-realtime / fun-asr-realtime",
+    modelHint: "Qwen-Audio 3.1 Message / Streaming · Qwen3 · Fun-ASR",
   },
   {
     kind: "aliyun_batch",
     title: "阿里云百炼 · 批式识别",
     subtitle: "录音结束后整段 HTTP 提交，网络波动更稳",
-    modelHint: "qwen3-asr-flash",
+    modelHint: "Qwen-Audio 3.1 Flash · Qwen3 Flash",
   },
   {
     kind: "deepseek_asr",
@@ -81,9 +82,18 @@ const ASR_PROVIDERS: AsrProviderCardDef[] = [
 ];
 
 const ALIYUN_REALTIME_MODELS = [
+  "qwen-audio-3.1-asr-flash-message",
+  "qwen-audio-3.1-asr-flash-streaming",
   "qwen3-asr-flash-realtime",
   "fun-asr-realtime",
 ];
+const ALIYUN_BATCH_MODELS = ["qwen-audio-3.1-asr-flash", "qwen3-asr-flash"];
+
+function formatAsrRate(rule: AsrPriceRule) {
+  return "input_per_1m_cny" in rule
+    ? `每百万 Token 输入 ¥${formatRate(rule.input_per_1m_cny)} / 输出 ¥${formatRate(rule.output_per_1m_cny)}`
+    : `¥${formatRate(rule.cny_per_hour)}/小时 · ¥${formatSecondRate(rule.cny_per_second)}/秒`;
+}
 
 const FALLBACK_CANDIDATES: Array<{
   kind: AsrProviderKind;
@@ -157,6 +167,25 @@ export function EnginesPage({
   const [asrTestResult, setAsrTestResult] =
     useState<ConnectionTestResult | null>(null);
 
+  const isRealtime = draft.asr.active_provider === "aliyun_realtime";
+  const modelField = isRealtime ? "realtime_model" : "batch_model";
+  const setAliyunModel = (model: string) => {
+    setAsrTestResult(null);
+    setDraft((prev) => ({
+      ...prev,
+      asr: { ...prev.asr, aliyun: { ...prev.asr.aliyun, [modelField]: model } },
+    }));
+  };
+
+  const [customWait, setCustomWait] = useState(false);
+  const firstWait = draft.llm.first_text_timeout_ms ?? 3000;
+  const useCustomWait = customWait || ![0, 1500, 3000].includes(firstWait);
+  const setFirstWait = (ms: number) =>
+    setDraft((prev) => ({
+      ...prev,
+      llm: { ...prev.llm, first_text_timeout_ms: ms },
+    }));
+
   const [testingLlm, setTestingLlm] = useState(false);
   const [llmTestResult, setLlmTestResult] =
     useState<ConnectionTestResult | null>(null);
@@ -167,6 +196,7 @@ export function EnginesPage({
 
   useEffect(() => {
     setDraft(structuredClone(config));
+    setCustomWait(false);
   }, [config]);
 
   useEffect(() => {
@@ -307,9 +337,7 @@ export function EnginesPage({
         provider: r.provider_label,
         fromDate: r.effective_from.slice(0, 10),
         untilDate: r.effective_until ? r.effective_until.slice(0, 10) : "至今",
-        summary: `¥${formatRate(r.cny_per_hour)}/h (¥${formatSecondRate(
-          r.cny_per_second
-        )}/s)${r.promo_note ? ` · ${r.promo_note}` : ""}`,
+        summary: formatAsrRate(r) + (r.promo_note ? ` · ${r.promo_note}` : ""),
         source: r.source_note,
       });
     }
@@ -510,60 +538,38 @@ export function EnginesPage({
                 />
               </FieldRow>
 
-              {draft.asr.active_provider === "aliyun_realtime" ? (
-                <>
-                  <FieldRow
-                    label="实时流式模型"
-                    hint="常用：qwen3-asr-flash-realtime 或 fun-asr-realtime"
-                  >
-                    <div className="space-y-2">
-                      <input
-                        type="text"
-                        value={draft.asr.aliyun.realtime_model}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            asr: {
-                              ...prev.asr,
-                              aliyun: {
-                                ...prev.asr.aliyun,
-                                realtime_model: e.target.value,
-                              },
-                            },
-                          }))
-                        }
-                        className="w-full rounded-md border border-notion-border bg-white px-3 py-1.5 font-mono text-[13px] text-notion-ink focus:border-notion-blue focus:outline-none focus:ring-2 focus:ring-notion-blue/15"
-                      />
-                      <div className="flex flex-wrap gap-1.5">
-                        {ALIYUN_REALTIME_MODELS.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                asr: {
-                                  ...prev.asr,
-                                  aliyun: {
-                                    ...prev.asr.aliyun,
-                                    realtime_model: m,
-                                  },
-                                },
-                              }))
-                            }
-                            className={`rounded px-2 py-0.5 font-mono text-[11px] border transition-colors duration-150 ${
-                              draft.asr.aliyun.realtime_model === m
-                                ? "border-notion-ink bg-notion-sidebar text-notion-ink"
-                                : "border-notion-border text-notion-muted hover:text-notion-ink"
-                            }`}
-                          >
-                            {m}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </FieldRow>
+              <FieldRow
+                label={isRealtime ? "实时流式模型" : "批式模型"}
+                hint={isRealtime ? "短句口述选 Message，持续转写选 Streaming" : undefined}
+              >
+                <div className="space-y-2">
+                  <input
+                    type="text"
+                    value={draft.asr.aliyun[modelField]}
+                    onChange={(e) => setAliyunModel(e.target.value)}
+                    className="w-full rounded-md border border-notion-border bg-white px-3 py-1.5 font-mono text-[13px] text-notion-ink focus:border-notion-blue focus:outline-none focus:ring-2 focus:ring-notion-blue/15"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {(isRealtime ? ALIYUN_REALTIME_MODELS : ALIYUN_BATCH_MODELS).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setAliyunModel(m)}
+                        className={`rounded px-2 py-0.5 font-mono text-[11px] border transition-colors duration-150 ${
+                          draft.asr.aliyun[modelField] === m
+                            ? "border-notion-ink bg-notion-sidebar text-notion-ink"
+                            : "border-notion-border text-notion-muted hover:text-notion-ink"
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </FieldRow>
 
+              {isRealtime ? (
+                <>
                   <FieldRow label="WebSocket 地址">
                     <input
                       type="text"
@@ -613,25 +619,6 @@ export function EnginesPage({
                 </>
               ) : (
                 <>
-                  <FieldRow label="批式模型">
-                    <input
-                      type="text"
-                      value={draft.asr.aliyun.batch_model}
-                      onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          asr: {
-                            ...prev.asr,
-                            aliyun: {
-                              ...prev.asr.aliyun,
-                              batch_model: e.target.value,
-                            },
-                          },
-                        }))
-                      }
-                      className="w-full rounded-md border border-notion-border bg-white px-3 py-1.5 font-mono text-[13px] text-notion-ink focus:border-notion-blue focus:outline-none focus:ring-2 focus:ring-notion-blue/15"
-                    />
-                  </FieldRow>
                   <FieldRow label="HTTP Base URL">
                     <input
                       type="text"
@@ -1059,7 +1046,7 @@ export function EnginesPage({
               文本润色 (LLM · SSE 流式)
             </h2>
             <p className="text-[13px] text-notion-muted mt-0.5">
-              采用 SSE 流式接收，长口述无固定总时长截断；仅在流式卡死超时或网络异常时安全回退 ASR 原文
+              默认等首字 3 秒，有正文后可继续生成长文本。
             </p>
           </div>
 
@@ -1258,6 +1245,45 @@ export function EnginesPage({
 
           {/* SSE Streaming Timeout Controls */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-notion-border">
+            <div className="sm:col-span-2">
+              <FieldRow
+                label="等待润色首字"
+                hint="超时就用识别原文。不限首字时，仍保留空闲和总超时。"
+              >
+                <div className="flex flex-wrap items-center gap-3">
+                  <SegmentedControl
+                    size="sm"
+                    ariaLabel="等待润色首字"
+                    value={useCustomWait ? "custom" : String(firstWait)}
+                    options={[
+                      { value: "1500", label: "1.5 秒" },
+                      { value: "3000", label: "3 秒" },
+                      { value: "0", label: "不限首字" },
+                      { value: "custom", label: "自定义" },
+                    ]}
+                    onChange={(value) => {
+                      setCustomWait(value === "custom");
+                      if (value !== "custom") setFirstWait(Number(value));
+                    }}
+                  />
+                  {useCustomWait && (
+                    <label className="inline-flex items-center gap-2 text-[13px] text-notion-muted">
+                      <input
+                        type="number"
+                        min={0}
+                        step={100}
+                        aria-label="自定义首字等待毫秒数"
+                        value={firstWait || ""}
+                        placeholder="0"
+                        onChange={(e) => setFirstWait(Math.max(0, Math.round(Number(e.target.value))))}
+                        className="w-24 rounded-md border border-notion-border bg-white px-2.5 py-1.5 font-mono text-notion-ink focus:border-notion-blue focus:outline-none"
+                      />
+                      毫秒
+                    </label>
+                  )}
+                </div>
+              </FieldRow>
+            </div>
             <FieldRow
               label="总超时限制 (ms)"
               hint="0 = 不限总时长（推荐）"
@@ -1285,7 +1311,7 @@ export function EnginesPage({
 
             <FieldRow
               label="流式空闲超时 (ms)"
-              hint="连续无字节到达才中止回退（默认 30000）"
+              hint="连续无生成进展时回退原文，心跳不计入进展（默认 30000）"
             >
               <input
                 type="number"
@@ -1661,7 +1687,7 @@ export function EnginesPage({
               )}
             </div>
             <p className="text-[13px] text-notion-muted mt-0.5">
-              严格按每次调用的精确时间戳及 DeepSeek 北京时间峰谷时段自动核算，无需手动维护单价
+              千问 3.1 按服务端返回的输入和输出 Token 估算，未返回用量的记录不计入总额。
             </p>
           </div>
 
@@ -1760,8 +1786,7 @@ export function EnginesPage({
                 <thead>
                   <tr className="border-b border-notion-border text-notion-muted">
                     <th className="py-2 pr-3 font-medium">模型</th>
-                    <th className="py-2 px-3 font-medium text-right">按小时</th>
-                    <th className="py-2 px-3 font-medium text-right">按秒</th>
+                    <th className="py-2 px-3 font-medium">单价</th>
                     <th className="py-2 pl-3 font-medium">官方来源</th>
                   </tr>
                 </thead>
@@ -1776,11 +1801,8 @@ export function EnginesPage({
                           {rule.provider_label}
                         </div>
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-notion-ink font-medium whitespace-nowrap">
-                        ¥{formatRate(rule.cny_per_hour)}/h
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-notion-muted whitespace-nowrap">
-                        ¥{formatSecondRate(rule.cny_per_second)}/s
+                      <td className="py-2.5 px-3 tabular-nums text-notion-ink">
+                        {formatAsrRate(rule)}
                       </td>
                       <td className="py-2.5 pl-3 text-notion-muted">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">

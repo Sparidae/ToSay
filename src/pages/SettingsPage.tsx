@@ -1,5 +1,7 @@
 import {
   ArrowUpCircle,
+  ChevronDown,
+  ChevronRight,
   Download,
   ExternalLink,
   FolderOpen,
@@ -14,6 +16,8 @@ import {
   APP_VERSION,
   type AppConfig,
   type AppInfo,
+  type AppInputPreference,
+  type UserStats,
   type OverlayPosition,
   type PendingUpdateInfo,
   type RemoteReleaseInfo,
@@ -22,7 +26,7 @@ import {
   type UpdateDownloadProgress,
 } from "../types/tosay";
 import { api } from "../lib/api";
-import { formatTimestamp } from "../lib/format";
+import { formatTimestamp, getAppFriendlyName } from "../lib/format";
 import { HotkeyRecorder } from "../components/HotkeyRecorder";
 import {
   NotionTabButton,
@@ -30,10 +34,11 @@ import {
   ToggleSwitch,
 } from "../components/NotionControls";
 
-type SettingsTab = "general" | "hotkey" | "microphone" | "sounds" | "about";
+type SettingsTab = "general" | "apps" | "hotkey" | "microphone" | "sounds" | "about";
 
 interface SettingsPageProps {
   config: AppConfig;
+  stats: UserStats | null;
   appInfo: AppInfo | null;
   pendingUpdate: PendingUpdateInfo | null;
   remoteRelease: RemoteReleaseInfo | null;
@@ -108,6 +113,7 @@ function stripInstantFields(cfg: AppConfig): AppConfig {
 
 export function SettingsPage({
   config,
+  stats,
   appInfo,
   pendingUpdate,
   remoteRelease,
@@ -232,6 +238,40 @@ export function SettingsPage({
     }
   };
 
+  const [appName, setAppName] = useState("");
+  const [editingApp, setEditingApp] = useState("");
+  const preferences = draft.app_preferences ?? {};
+  const exe = appName.trim().toLowerCase();
+  const appNames = useMemo(
+    () => Object.values(stats?.by_app ?? {})
+      .filter(({ app }) => app.endsWith(".exe"))
+      .sort((a, b) => b.recordings - a.recordings),
+    [stats]
+  );
+
+  const updatePreference = (name: string, patch: Partial<AppInputPreference>) => {
+    setDraft((prev) => {
+      const next = { ...prev.app_preferences };
+      next[name] = { ...next[name], ...patch };
+      return { ...prev, app_preferences: next };
+    });
+  };
+
+  const addPreference = () => {
+    if (!/^[^\\/:*?"<>|]+\.exe$/.test(exe)) {
+      onNotify("error", "请输入程序文件名，例如 code.exe");
+      return;
+    }
+    if (!preferences[exe]) {
+      updatePreference(exe, {
+        polish: null, copy_only: false, disable_learning: false,
+        model: "", prompt: "", vocabulary: [],
+      });
+    }
+    setEditingApp(exe);
+    setAppName("");
+  };
+
   const volumePct = Math.round(draft.sounds.volume * 100);
 
   return (
@@ -244,7 +284,7 @@ export function SettingsPage({
               设置
             </h1>
             <p className="text-[14px] text-notion-muted">
-              配置开机启动、快捷键、麦克风、提示音及应用信息
+              配置常规选项、应用偏好、快捷键、麦克风和提示音
             </p>
           </div>
 
@@ -279,6 +319,11 @@ export function SettingsPage({
             active={activeTab === "general"}
             onClick={() => setActiveTab("general")}
             label="常规"
+          />
+          <NotionTabButton
+            active={activeTab === "apps"}
+            onClick={() => setActiveTab("apps")}
+            label="应用偏好"
           />
           <NotionTabButton
             active={activeTab === "hotkey"}
@@ -508,6 +553,136 @@ export function SettingsPage({
         </div>
       )}
 
+      {activeTab === "apps" && (
+        <section className="space-y-4">
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(e) => { e.preventDefault(); addPreference(); }}
+          >
+            <input
+              list="known-apps"
+              aria-label="程序文件名"
+              placeholder="选择常用应用或输入程序名，如 code.exe"
+              className="min-w-0 flex-1 rounded-md border border-notion-border bg-white px-3 py-2 text-[13px] focus:border-notion-blue focus:outline-none"
+              value={appName}
+              onChange={(e) => setAppName(e.target.value)}
+            />
+            <datalist id="known-apps">
+              {appNames.map(({ app }) => (
+                <option key={app} value={app} label={getAppFriendlyName(app)} />
+              ))}
+            </datalist>
+            <button
+              type="submit"
+              disabled={!exe}
+              className="rounded-md border border-notion-border bg-white px-3 py-2 text-[13px] font-medium hover:bg-notion-sidebar disabled:opacity-40"
+            >
+              {preferences[exe] ? "编辑偏好" : "添加应用"}
+            </button>
+          </form>
+          {Object.keys(preferences).length === 0 && (
+            <p className="text-[13px] text-notion-muted">所有应用都使用全局设置。</p>
+          )}
+          {Object.entries(preferences).map(([name, pref]) => {
+            const set = (patch: Partial<AppInputPreference>) => updatePreference(name, patch);
+            const friendly = getAppFriendlyName(name);
+            const isOpen = editingApp === name;
+            const policy = pref.polish === null ? "跟随全局" : pref.polish ? "润色" : "原文";
+            return (
+              <div key={name} className="rounded-lg border border-notion-border bg-white">
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  className="flex w-full items-center gap-3 px-4 py-3 text-left text-[13px] hover:bg-notion-sidebar"
+                  onClick={() => setEditingApp(isOpen ? "" : name)}
+                >
+                  {isOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                  <span className="min-w-0 flex-1 truncate font-medium">{friendly}
+                    {friendly !== name && <span className="ml-2 text-notion-muted">{name}</span>}
+                  </span>
+                  <span className="text-notion-muted">
+                    {[policy, pref.copy_only && "仅复制", pref.disable_learning && "不学习"].filter(Boolean).join(" · ")}
+                  </span>
+                </button>
+                {isOpen && (
+                  <div className="space-y-4 border-t border-notion-border p-4 text-[13px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>主快捷键</span>
+                      <SegmentedControl
+                        size="sm"
+                        ariaLabel="主快捷键润色偏好"
+                        value={pref.polish === null ? "inherit" : String(pref.polish)}
+                        onChange={(v) => set({ polish: v === "inherit" ? null : v === "true" })}
+                        options={[
+                          { value: "inherit", label: "跟随全局" },
+                          { value: "true", label: "润色" },
+                          { value: "false", label: "原文直出" },
+                        ]}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      仅复制，不自动粘贴
+                      <ToggleSwitch checked={pref.copy_only} onChange={(value) => set({ copy_only: value })} label="仅复制" />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      禁用自动学习
+                      <ToggleSwitch checked={pref.disable_learning} onChange={(value) => set({ disable_learning: value })} label="禁用自动学习" />
+                    </div>
+                    <details className="space-y-3">
+                      <summary className="cursor-pointer text-notion-muted">
+                        模型、提示词和热词{(pref.model || pref.prompt || pref.vocabulary.length > 0) && " · 已自定义"}
+                      </summary>
+                      <label className="block">
+                        当前服务商的润色模型
+                        <input
+                          className="mt-1.5 w-full rounded-md border border-notion-border px-3 py-2 font-mono focus:border-notion-blue focus:outline-none"
+                          value={pref.model}
+                          placeholder={draft.llm.model}
+                          onChange={(e) => set({ model: e.target.value })}
+                        />
+                      </label>
+                      <label className="block">
+                        润色提示词
+                        <textarea
+                          className="mt-1.5 w-full rounded-md border border-notion-border px-3 py-2 focus:border-notion-blue focus:outline-none"
+                          value={pref.prompt}
+                          rows={4}
+                          placeholder="留空使用全局提示词。用 {{vocabulary}} 插入热词。"
+                          onChange={(e) => set({ prompt: e.target.value })}
+                        />
+                      </label>
+                      <label className="block">
+                        追加热词
+                        <textarea
+                          className="mt-1.5 w-full rounded-md border border-notion-border px-3 py-2 focus:border-notion-blue focus:outline-none"
+                          value={pref.vocabulary.join("\n")}
+                          rows={3}
+                          placeholder="每行一个，保留全局热词"
+                          onChange={(e) => set({ vocabulary: e.target.value.split("\n") })}
+                          onBlur={() => set({ vocabulary: pref.vocabulary.map((w) => w.trim()).filter(Boolean) })}
+                        />
+                      </label>
+                    </details>
+                    <button
+                      type="button"
+                      className="text-red-600 hover:underline"
+                      onClick={() => {
+                        const next = { ...preferences };
+                        delete next[name];
+                        setDraft((prev) => ({ ...prev, app_preferences: next }));
+                        setEditingApp("");
+                      }}
+                    >
+                      移除此应用偏好
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </section>
+      )}
+
       {/* ================================================================ */}
       {/* Tab 2: Global Hotkeys                                            */}
       {/* ================================================================ */}
@@ -525,7 +700,7 @@ export function SettingsPage({
           <div className="rounded-lg border border-notion-border bg-white divide-y divide-notion-border">
             <SettingRow
               title="主录音热键"
-              description="遵循当前全局 AI 去 Slop 润色开关"
+              description="遵循当前应用的润色偏好，未设置时跟随全局开关"
             >
               <HotkeyRecorder
                 value={draft.hotkey.primary}
@@ -560,7 +735,7 @@ export function SettingsPage({
 
             <SettingRow
               title="取消热键"
-              description="仅在录音、识别或润色期间拦截生效，空闲时完全放行"
+              description="录音或识别时取消本段，润色时改用原文。录下一段时，按 Shift+Esc 跳过最早一段润色。"
             >
               <HotkeyRecorder
                 value={draft.hotkey.cancel}

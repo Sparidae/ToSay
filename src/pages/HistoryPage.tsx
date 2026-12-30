@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   AsrProviderKind,
   FailedRecording,
@@ -33,6 +33,8 @@ import { SegmentedControl } from "../components/NotionControls";
 
 interface HistoryPageProps {
   refreshToken: number;
+  initialInbox?: boolean;
+  onInboxCount?: (count: number) => void;
   failedRecordings: FailedRecording[];
   retryingFailedId: string | null;
   onRetryFailed: (
@@ -50,6 +52,8 @@ const PAGE_SIZE = 50;
 
 export function HistoryPage({
   refreshToken,
+  initialInbox,
+  onInboxCount,
   failedRecordings,
   retryingFailedId,
   onRetryFailed,
@@ -82,7 +86,63 @@ export function HistoryPage({
     Record<string, string>
   >({});
   const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
-  const hasAutoExpandedRef = useRef(false);
+
+  const [view, setView] = useState<"inbox" | "all" | null>(
+    initialInbox ? "inbox" : null
+  );
+  const [inboxItems, setInbox] = useState<HistoryEntry[] | null>(null);
+  const inbox = inboxItems ?? [];
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [resolving, setResolving] = useState(false);
+  const [inboxRefresh, setInboxRefresh] = useState(0);
+  const showInbox = view === "inbox";
+  const chosen = inbox.filter((entry) => selected.has(entry.id));
+
+  useEffect(() => {
+    let active = true;
+    api.getInbox().then(
+      (items) => {
+        if (!active) return;
+        setInbox(items);
+        setView((prev) => prev ?? (items.length ? "inbox" : "all"));
+        onInboxCount?.(items.length);
+      },
+      (err) => {
+        if (!active) return;
+        setView("all");
+        onNotify("error", `加载未上屏记录失败：${String(err)}`);
+      }
+    );
+    return () => {
+      active = false;
+    };
+  }, [refreshToken, inboxRefresh, onInboxCount, onNotify]);
+
+  const copyEntries = async (entries: HistoryEntry[]) => {
+    try {
+      const text = entries.map((entry) => entry.final_text).reverse().join("\n");
+      await api.copyText(text);
+      onNotify("success", `已按口述顺序复制 ${entries.length} 条`);
+    } catch (err) {
+      onNotify("error", `复制失败：${String(err)}`);
+    }
+  };
+
+  const markHandled = async (ids: string[]) => {
+    setResolving(true);
+    try {
+      await api.resolveInbox(ids);
+      const handled = new Set(ids);
+      setInbox((prev) => prev && prev.filter((entry) => !handled.has(entry.id)));
+      setSelected((prev) => new Set([...prev].filter((id) => !handled.has(id))));
+      setInboxRefresh((n) => n + 1);
+      onNotify("success", "已标记处理，历史记录已保留");
+    } catch (err) {
+      onNotify("error", `标记失败：${String(err)}`);
+    } finally {
+      setResolving(false);
+    }
+  };
 
   // Debounce keyword search
   useEffect(() => {
@@ -115,17 +175,6 @@ export function HistoryPage({
               }
             : res
         );
-
-        // On very first load, expand the first entry with an interesting diff for immediate clarity
-        if (!hasAutoExpandedRef.current && !append && res.items.length > 0) {
-          hasAutoExpandedRef.current = true;
-          const firstDiff = res.items.find(
-            (e) => e.raw_text !== e.final_text || e.fallback_reason
-          );
-          if (firstDiff) {
-            setExpandedIds(new Set([firstDiff.id]));
-          }
-        }
       } catch (err) {
         onNotify("error", `加载历史记录失败：${String(err)}`);
       } finally {
@@ -184,6 +233,7 @@ export function HistoryPage({
           total: Math.max(0, prev.total - 1),
         }));
         setConfirmDeleteId(null);
+        setInboxRefresh((n) => n + 1);
         onNotify("info", "已删除该条历史记录");
       }
     } catch (err) {
@@ -222,22 +272,35 @@ export function HistoryPage({
     Boolean(asrProvider);
 
   return (
-    <div className="space-y-6">
+    <div className={showInbox ? "space-y-3" : "space-y-6"}>
       {/* Header */}
-      <header className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-notion-border">
-        <div className="space-y-1">
-          <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-notion-ink leading-tight">
-            历史记录
-          </h1>
-          <p className="text-[14px] text-notion-muted tabular-nums">
-            成功记录仅存纯文本（零音频）；仅全部识别失败时短期暂存待补救音频，补救后即删 · 共{" "}
-            <span className="text-notion-ink font-medium">{data.total}</span> 条匹配记录
-          </p>
-        </div>
-
+      <header className="flex flex-wrap items-center gap-3 pb-4 border-b border-notion-border">
+        <h1 className="mr-auto text-[24px] font-semibold tracking-[-0.02em] text-notion-ink leading-tight">
+          {showInbox ? "收件箱" : "全部历史"}
+        </h1>
+        <SegmentedControl<"inbox" | "all">
+          ariaLabel="历史视图"
+          value={view ?? "all"}
+          onChange={(next) => {
+            setView(next);
+            setExpandedIds(new Set());
+          }}
+          options={[
+            { value: "inbox", label: `未上屏 · ${inbox.length}` },
+            {
+              value: "all",
+              label: failedRecordings.length
+                ? `全部历史 · ${failedRecordings.length} 条待补救`
+                : "全部历史",
+            },
+          ]}
+        />
         <button
           type="button"
-          onClick={() => void fetchHistory(0, false)}
+          onClick={() => {
+            void fetchHistory(0, false);
+            setInboxRefresh((n) => n + 1);
+          }}
           className="inline-flex items-center gap-1.5 rounded-md border border-notion-border bg-white px-3 py-1.5 text-[13px] text-notion-muted hover:text-notion-ink hover:bg-notion-sidebar transition-colors duration-150"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -246,7 +309,7 @@ export function HistoryPage({
       </header>
 
       {/* Pending Failed Recordings Recovery Panel (only rendered when failures exist) */}
-      {failedRecordings.length > 0 && (
+      {view === "all" && failedRecordings.length > 0 && (
         <section
           aria-label="待补救的失败录音"
           className="rounded-lg border border-[#F3C8C8] bg-[#FFF8F8] overflow-hidden"
@@ -432,8 +495,49 @@ export function HistoryPage({
         </section>
       )}
 
+      {showInbox && inbox.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-[13px]">
+          <label className="inline-flex items-center gap-2 mr-auto pl-5 text-notion-muted cursor-pointer">
+            <input
+              type="checkbox"
+              checked={chosen.length === inbox.length}
+              onChange={(e) => setSelected(new Set(e.target.checked ? inbox.map((item) => item.id) : []))}
+              className="accent-notion-blue"
+            />
+            {chosen.length ? `已选 ${chosen.length} 条` : "全选"}
+          </label>
+          {chosen.length > 0 && (
+            <>
+              <button
+                type="button"
+                disabled={resolving}
+                onClick={() => void markHandled(chosen.map((item) => item.id))}
+                className="rounded-md px-3 py-1.5 text-notion-muted hover:text-notion-ink hover:bg-notion-hover disabled:opacity-50"
+              >
+                标记已处理
+              </button>
+              <button
+                type="button"
+                onClick={() => void copyEntries(chosen)}
+                className="rounded-md px-3 py-1.5 bg-notion-blue text-white hover:opacity-90"
+              >
+                复制所选
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => void copyEntries(inbox)}
+            className="inline-flex items-center gap-1.5 rounded-md border border-notion-border px-3 py-1.5 text-notion-ink hover:bg-notion-sidebar"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            复制全部
+          </button>
+        </div>
+      )}
+
       {/* Search & Filter Toolbar */}
-      <div className="flex flex-wrap items-center gap-2.5">
+      <div className={showInbox ? "hidden" : "flex flex-wrap items-center gap-2.5"}>
         <div className="relative flex-1 min-w-[220px]">
           <Search className="w-4 h-4 text-notion-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
@@ -514,11 +618,15 @@ export function HistoryPage({
 
       {/* History List */}
       <div className="rounded-lg border border-notion-border bg-white divide-y divide-notion-border">
-        {loading && data.items.length === 0 ? (
+        {view === null || (showInbox ? !inboxItems : loading && data.items.length === 0) ? (
           <div className="py-16 text-center text-[13px] text-notion-muted">
             正在加载历史记录…
           </div>
-        ) : data.items.length === 0 ? (
+        ) : showInbox && inbox.length === 0 ? (
+          <div className="py-16 text-center text-[14px] text-notion-muted">
+            暂无未上屏记录
+          </div>
+        ) : !showInbox && data.items.length === 0 ? (
           <div className="py-16 text-center space-y-1.5">
             <div className="text-[14px] font-medium text-notion-ink">
               {hasFilters ? "没有符合筛选条件的记录" : "还没有语音输入记录"}
@@ -530,7 +638,7 @@ export function HistoryPage({
             </div>
           </div>
         ) : (
-          data.items.map((entry) => (
+          (showInbox ? inbox : data.items).map((entry) => (
             <HistoryRow
               key={entry.id}
               entry={entry}
@@ -541,13 +649,24 @@ export function HistoryPage({
               onCopy={handleCopy}
               onDelete={() => void handleDelete(entry.id)}
               onCancelDelete={() => setConfirmDeleteId(null)}
+              inboxAction={showInbox ? {
+                checked: selected.has(entry.id),
+                resolving,
+                onToggle: () => setSelected((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(entry.id)) next.delete(entry.id);
+                  else next.add(entry.id);
+                  return next;
+                }),
+                onResolve: () => void markHandled([entry.id]),
+              } : undefined}
             />
           ))
         )}
       </div>
 
       {/* Load More */}
-      {data.items.length < data.total && (
+      {!showInbox && data.items.length < data.total && (
         <div className="flex justify-center pt-1">
           <button
             type="button"
@@ -574,6 +693,7 @@ function HistoryRow({
   onCopy,
   onDelete,
   onCancelDelete,
+  inboxAction,
 }: {
   entry: HistoryEntry;
   expanded: boolean;
@@ -583,16 +703,33 @@ function HistoryRow({
   onCopy: (id: string, kind: "final" | "raw", text: string) => void;
   onDelete: () => void;
   onCancelDelete: () => void;
+  inboxAction?: {
+    checked: boolean;
+    resolving: boolean;
+    onToggle: () => void;
+    onResolve: () => void;
+  };
 }) {
   const hasDiff = entry.raw_text !== entry.final_text;
   const copiedFinal = copiedKey === `${entry.id}:final`;
   const copiedRaw = copiedKey === `${entry.id}:raw`;
 
   return (
-    <article className="px-5 py-4 space-y-2.5 hover:bg-notion-sidebar/30 transition-colors duration-150">
+    <article className={`px-5 hover:bg-notion-sidebar/30 transition-colors duration-150 ${
+      inboxAction ? "py-3 space-y-1.5" : "py-4 space-y-2.5"
+    }`}>
       {/* Top Meta Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-notion-muted tabular-nums">
+          {inboxAction && (
+            <input
+              type="checkbox"
+              checked={inboxAction.checked}
+              aria-label={`选择 ${formatTimestamp(entry.timestamp)} 的记录`}
+              onChange={inboxAction.onToggle}
+              className="accent-notion-blue cursor-pointer"
+            />
+          )}
           <span className="font-mono text-notion-ink font-medium">
             {formatTimestamp(entry.timestamp)}
           </span>
@@ -603,54 +740,80 @@ function HistoryRow({
           >
             {getAppFriendlyName(entry.target_app)}
           </span>
-          <span className="text-notion-border">/</span>
-          <span className="font-mono">{formatAudioSeconds(entry.audio_duration_ms)}</span>
-          <span className="font-mono">
-            {getAsrProviderShort(entry.asr_provider)} {entry.asr_latency_ms}ms
-          </span>
-          {entry.polished && entry.llm_latency_ms != null && (
-            <span className="font-mono text-notion-green">
-              去 Slop {entry.llm_latency_ms}ms
+          {(entry.composed || entry.delivery === "draft") && (
+            <span className="rounded bg-[#F2F8FE] px-1.5 py-0.5 text-[11px] text-[#1D68B8] font-medium">
+              {entry.composed ? "合稿" : "合稿素材"}
             </span>
           )}
-          {!entry.polished && !entry.fallback_reason && (
-            <span className="rounded bg-notion-hover px-1.5 py-0.5 text-[11px] text-notion-muted">
-              原文直出
+          {inboxAction ? (
+            <span className={entry.delivery === "failed" ? "text-notion-amber" : "text-notion-muted"}>
+              {entry.delivery === "failed" ? "粘贴失败" : "仅复制"}
             </span>
-          )}
-          {entry.fallback_reason && (
-            <span className="rounded bg-[#FDF3E7] px-1.5 py-0.5 text-[11px] text-notion-amber font-medium">
-              已回退原文
-            </span>
-          )}
-          {entry.asr_fallback_note && (
-            <span
-              title={entry.asr_fallback_note}
-              className="rounded bg-[#F2F8FE] px-1.5 py-0.5 text-[11px] text-[#1D68B8] font-medium"
-            >
-              {entry.asr_fallback_note.startsWith("补救")
-                ? "已补救"
-                : "自动回退"}
-            </span>
+          ) : (
+            <>
+              {!entry.composed && (
+                <>
+                  <span className="text-notion-border">/</span>
+                  <span className="font-mono">{formatAudioSeconds(entry.audio_duration_ms)}</span>
+                  <span className="font-mono">
+                    {getAsrProviderShort(entry.asr_provider)} {entry.asr_latency_ms}ms
+                  </span>
+                  {entry.asr_usage && (
+                    <span className="font-mono" title={entry.asr_model}>
+                      入 {entry.asr_usage.input_tokens} / 出 {entry.asr_usage.output_tokens} Token
+                    </span>
+                  )}
+                </>
+              )}
+              {entry.polished && entry.llm_latency_ms != null && (
+                <span className="font-mono text-notion-green">
+                  去 Slop {entry.llm_latency_ms}ms
+                </span>
+              )}
+              {!entry.composed && entry.delivery !== "draft" && !entry.polished && !entry.fallback_reason && (
+                <span className="rounded bg-notion-hover px-1.5 py-0.5 text-[11px] text-notion-muted">
+                  原文直出
+                </span>
+              )}
+              {entry.fallback_reason && (
+                <span className="rounded bg-[#FDF3E7] px-1.5 py-0.5 text-[11px] text-notion-amber font-medium">
+                  已回退原文
+                </span>
+              )}
+              {entry.asr_fallback_note && (
+                <span
+                  title={entry.asr_fallback_note}
+                  className="rounded bg-[#F2F8FE] px-1.5 py-0.5 text-[11px] text-[#1D68B8] font-medium"
+                >
+                  {entry.asr_fallback_note.startsWith("补救")
+                    ? "已补救"
+                    : "自动回退"}
+                </span>
+              )}
+            </>
           )}
         </div>
 
         {/* Quick Actions */}
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1">
           <button
             type="button"
             onClick={() => onCopy(entry.id, "final", entry.final_text)}
-            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[12px] text-notion-ink bg-notion-sidebar hover:bg-notion-hover border border-notion-border transition-colors duration-150"
+            className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[12px] font-medium transition-colors duration-150 ${
+              inboxAction
+                ? "text-white bg-notion-blue hover:opacity-90"
+                : "text-notion-ink bg-notion-sidebar hover:bg-notion-hover border border-notion-border"
+            }`}
           >
             {copiedFinal ? (
-              <Check className="w-3.5 h-3.5 text-notion-green" />
+              <Check className="w-3.5 h-3.5" />
             ) : (
-              <Copy className="w-3.5 h-3.5 text-notion-muted" />
+              <Copy className="w-3.5 h-3.5" />
             )}
-            <span>{copiedFinal ? "已复制" : "复制结果"}</span>
+            <span>{copiedFinal ? "已复制" : inboxAction ? "复制" : "复制结果"}</span>
           </button>
 
-          {hasDiff && (
+          {hasDiff && (!inboxAction || expanded) && (
             <button
               type="button"
               onClick={() => onCopy(entry.id, "raw", entry.raw_text)}
@@ -665,26 +828,39 @@ function HistoryRow({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onToggleExpand}
-            aria-expanded={expanded}
-            className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[12px] transition-colors duration-150 ${
-              expanded
-                ? "bg-notion-hover text-notion-ink font-medium"
-                : "text-notion-muted hover:text-notion-ink hover:bg-notion-hover"
-            }`}
-          >
-            <FileDiff className="w-3.5 h-3.5" />
-            <span>对比</span>
-            {expanded ? (
-              <ChevronDown className="w-3 h-3" />
-            ) : (
-              <ChevronRight className="w-3 h-3" />
-            )}
-          </button>
+          {(hasDiff || !inboxAction) && (
+            <button
+              type="button"
+              onClick={onToggleExpand}
+              aria-expanded={expanded}
+              className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[12px] transition-colors duration-150 ${
+                expanded
+                  ? "bg-notion-hover text-notion-ink font-medium"
+                  : "text-notion-muted hover:text-notion-ink hover:bg-notion-hover"
+              }`}
+            >
+              <FileDiff className="w-3.5 h-3.5" />
+              <span>{hasDiff ? "对比" : "详情"}</span>
+              {expanded ? (
+                <ChevronDown className="w-3 h-3" />
+              ) : (
+                <ChevronRight className="w-3 h-3" />
+              )}
+            </button>
+          )}
 
-          {confirmingDelete ? (
+          {inboxAction ? (
+            <button
+              type="button"
+              disabled={inboxAction.resolving}
+              onClick={inboxAction.onResolve}
+              title="移出未上屏，保留历史记录"
+              className="inline-flex items-center gap-1 rounded border border-notion-border px-2 py-1 text-[12px] text-notion-ink hover:bg-notion-hover disabled:opacity-50"
+            >
+              <Check className="w-3.5 h-3.5" />
+              标记已处理
+            </button>
+          ) : confirmingDelete ? (
             <span className="inline-flex items-center gap-1 ml-1">
               <button
                 type="button"
@@ -716,7 +892,7 @@ function HistoryRow({
       </div>
 
       {/* Main Text Preview */}
-      <p className="text-[14px] leading-relaxed text-notion-ink break-words">
+      <p className="whitespace-pre-wrap text-[14px] leading-relaxed text-notion-ink break-words">
         {entry.final_text}
       </p>
 

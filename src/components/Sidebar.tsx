@@ -3,6 +3,7 @@ import {
   BarChart3,
   Clock,
   Cpu,
+  Files,
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
@@ -18,7 +19,7 @@ import {
   getPhaseLabel,
 } from "../lib/format";
 
-export type PageId = "overview" | "history" | "prompt" | "engines" | "settings";
+export type PageId = "overview" | "history" | "compose" | "prompt" | "engines" | "settings";
 
 interface NavItem {
   id: PageId;
@@ -28,7 +29,8 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: "overview", label: "概览", icon: BarChart3 },
-  { id: "history", label: "历史记录", icon: Clock },
+  { id: "compose", label: "多段合稿", icon: Files },
+  { id: "history", label: "收件箱与历史", icon: Clock },
   { id: "prompt", label: "润色规则", icon: Sparkles },
   { id: "engines", label: "模型配置", icon: Cpu },
   { id: "settings", label: "设置", icon: SlidersHorizontal },
@@ -41,6 +43,9 @@ interface SidebarProps {
   primaryHotkey: string;
   isPreviewMock: boolean;
   failedCount: number;
+  inboxCount: number;
+  collecting: boolean;
+  segmentCount: number;
   pendingUpdate: PendingUpdateInfo | null;
   applyingUpdate: boolean;
   onApplyUpdate: () => Promise<void>;
@@ -53,6 +58,9 @@ export function Sidebar({
   primaryHotkey,
   isPreviewMock,
   failedCount,
+  inboxCount,
+  collecting,
+  segmentCount,
   pendingUpdate,
   applyingUpdate,
   onApplyUpdate,
@@ -111,9 +119,26 @@ export function Sidebar({
                 }`}
               />
               <span className="truncate flex-1 text-left">{item.label}</span>
+              {item.id === "compose" && (collecting || segmentCount > 0) && (
+                <span
+                  className={`shrink-0 text-[11px] tabular-nums ${collecting ? "text-notion-green" : "text-notion-muted"}`}
+                >
+                  {collecting && "收集中 · "}{segmentCount} 段
+                </span>
+              )}
+              {item.id === "history" && inboxCount > 0 && (
+                <span
+                  title={`有 ${inboxCount} 条未上屏`}
+                  aria-label={`${inboxCount} 条未上屏`}
+                  className="shrink-0 rounded-full bg-[#E3F0FC] px-1.5 py-[1px] font-mono text-[11px] font-medium text-[#1D68B8] tabular-nums"
+                >
+                  {inboxCount}
+                </span>
+              )}
               {item.id === "history" && failedCount > 0 && (
                 <span
                   title={`有 ${failedCount} 条失败录音待重新识别`}
+                  aria-label={`${failedCount} 条识别失败`}
                   className="shrink-0 rounded-full bg-[#FCEAEA] border border-[#F3C8C8] px-1.5 py-[1px] font-mono text-[11px] font-medium text-[#B83232] tabular-nums"
                 >
                   {failedCount}

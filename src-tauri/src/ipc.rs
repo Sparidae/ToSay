@@ -41,6 +41,8 @@ pub type Result<T> = std::result::Result<T, IpcError>;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
+    GetDraft,
+    DraftAction { action: crate::models::DraftAction },
     Ping,
     GetStatus,
     SetPolishEnabled { enabled: bool },
@@ -68,6 +70,7 @@ pub enum IpcRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
+    Draft { draft: crate::models::DictationDraft },
     Ok,
     Bool { value: bool },
     Count { value: usize },
@@ -75,7 +78,7 @@ pub enum IpcResponse {
     Status { status: DaemonStatus },
     Text { text: String },
     FailedRecordings { items: Vec<FailedRecording> },
-    RetryResult { result: RetryFailedResult },
+    RetryResult { result: Box<RetryFailedResult> },
     UpdateInfo { update: Option<PendingUpdateInfo> },
     Subscribed,
     Error { message: String },
@@ -84,6 +87,7 @@ pub enum IpcResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcEvent {
+    DraftChanged { draft: crate::models::DictationDraft },
     StatusChanged { status: DaemonStatus },
     PhaseChanged {
         phase: DaemonPhase,

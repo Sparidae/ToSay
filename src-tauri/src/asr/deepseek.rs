@@ -115,6 +115,7 @@ pub async fn transcribe(
         } else {
             model.to_string()
         },
+        usage: None,
         fallback_from: None,
     })
 }
