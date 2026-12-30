@@ -814,6 +814,8 @@ function getActiveModelForConfig(cfg: AppConfig): string {
       return cfg.asr.deepseek.model;
     case "openai_compat":
       return cfg.asr.openai_compat.model;
+    case "tinyasr":
+      return "tinyasr-zh-Hans";
   }
 }
 
@@ -1586,7 +1588,9 @@ export const api = {
     return {
       ok: true,
       latency_ms: provider === "deepseek_asr" ? 245 : 168,
-      message: "预览模式模拟连接成功（实际运行将直连所选云端端点）",
+      message: provider === "tinyasr"
+        ? "预览模式模拟本地模型加载成功"
+        : "预览模式模拟连接成功（实际运行将直连所选云端端点）",
     };
   },
 
@@ -1644,12 +1648,12 @@ export const api = {
       new URLSearchParams(window.location.search).get("mockUpdate") === "1"
     ) {
       return {
-        version: "0.2.6",
+        version: "0.2.7",
         current_version: APP_VERSION,
         notes: "将通过新版官方安装程序静默完成升级并自动重启。",
         staged_at: new Date().toISOString(),
         staged_exe_path:
-          "C:\\Users\\demo\\AppData\\Local\\ToSay\\pending-update\\ToSay_0.2.6_x64-setup.exe",
+          "C:\\Users\\demo\\AppData\\Local\\ToSay\\pending-update\\ToSay_0.2.7_x64-setup.exe",
         is_installer: true,
       };
     }

@@ -3,6 +3,8 @@ node_modules/
 dist/
 src-tauri/target/
 src-tauri/gen/
+src-tauri/tinyasr/*.tzf
+src-tauri/tinyasr/*.onnx
 release-assets/
 release-notes.md
 

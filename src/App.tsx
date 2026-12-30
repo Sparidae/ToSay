@@ -673,7 +673,7 @@ export function App() {
         );
         notify(
           "info",
-          enabled ? "已开启 AI 去 Slop 润色" : "已关闭润色，将直出云端 ASR 原文"
+          enabled ? "已开启 AI 去 Slop 润色" : "已关闭润色，将直出 ASR 原文"
         );
       } catch (err) {
         notify("error", `切换润色开关失败：${String(err)}`);

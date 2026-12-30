@@ -5,6 +5,13 @@ All notable changes to **ToSay** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] - 2026-12-31
+
+### 新增
+- 「模型配置 → 语音识别」新增 TinyASR 本地中文（测试）。选择后保存配置，或在托盘切换。安装包自带简体中文模型，松手后在本机完成整段识别，无需 API Key。
+- 支持个人热词、历史筛选和用本地模型重试失败录音。保留你当前的识别引擎和设置。
+- TinyASR 不会将录音自动转发给云端。若希望文本也留在本机，请关闭云端润色和自动学习。
+
 ## [0.2.5] - 2026-12-30
 
 ### 新增

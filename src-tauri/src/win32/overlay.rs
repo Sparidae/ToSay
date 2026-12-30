@@ -69,6 +69,7 @@ pub fn asr_provider_overlay_label(provider: AsrProviderKind) -> &'static str {
         AsrProviderKind::AliyunRealtime => "百炼实时识别",
         AsrProviderKind::AliyunBatch => "百炼批式识别",
         AsrProviderKind::OpenaiCompat => "语音识别",
+        AsrProviderKind::TinyAsr => "TinyASR 本地识别",
     }
 }
 

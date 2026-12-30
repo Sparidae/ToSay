@@ -79,6 +79,12 @@ const ASR_PROVIDERS: AsrProviderCardDef[] = [
     subtitle: "标准 /audio/transcriptions（Groq / 硅基流动 / 自建）",
     modelHint: "whisper-1",
   },
+  {
+    kind: "tinyasr",
+    title: "TinyASR · 本地中文（测试）",
+    subtitle: "录音结束后在本机识别，无需密钥和识别费用",
+    modelHint: "tinyasr-zh-Hans",
+  },
 ];
 
 const ALIYUN_REALTIME_MODELS = [
@@ -167,6 +173,7 @@ export function EnginesPage({
   const [asrTestResult, setAsrTestResult] =
     useState<ConnectionTestResult | null>(null);
 
+  const isTinyAsr = draft.asr.active_provider === "tinyasr";
   const isRealtime = draft.asr.active_provider === "aliyun_realtime";
   const modelField = isRealtime ? "realtime_model" : "batch_model";
   const setAliyunModel = (model: string) => {
@@ -460,7 +467,6 @@ export function EnginesPage({
           语音识别服务 (ASR)
         </h2>
 
-        {/* 4 Provider Selector Cards */}
         <div
           role="radiogroup"
           aria-label="选择语音识别服务"
@@ -481,7 +487,7 @@ export function EnginesPage({
                     asr: { ...prev.asr, active_provider: card.kind },
                   }));
                 }}
-                className={`text-left rounded-lg border p-3.5 transition-colors duration-150 ${
+                className={`${card.kind === "tinyasr" ? "sm:col-span-2" : ""} text-left rounded-lg border p-3.5 transition-colors duration-150 ${
                   selected
                     ? "border-notion-ink bg-notion-sidebar/70"
                     : "border-notion-border bg-white hover:bg-notion-sidebar/40"
@@ -778,6 +784,11 @@ export function EnginesPage({
           )}
 
           {/* Shared ASR language & timeout + test button */}
+          {isTinyAsr ? (
+            <p className="text-[13px] text-notion-muted leading-relaxed">
+              录音只在本机识别，失败时不会自动转到云端。启用云端润色或自动学习时，文本仍会发送给相应服务。
+            </p>
+          ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-notion-border">
             <FieldRow label="识别主语言">
               <select
@@ -819,6 +830,7 @@ export function EnginesPage({
               />
             </FieldRow>
           </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
             <TestResultBadge result={asrTestResult} />
@@ -833,12 +845,13 @@ export function EnginesPage({
               ) : (
                 <Zap className="w-3.5 h-3.5 text-notion-muted" />
               )}
-              <span>{testingAsr ? "正在测试…" : "测试 ASR 连接"}</span>
+              <span>{testingAsr ? "正在测试…" : isTinyAsr ? "检查本地模型" : "测试 ASR 连接"}</span>
             </button>
           </div>
         </div>
 
         {/* Layer 1 + 2 + 3 Resilience & Cross-Provider Failover */}
+        {!isTinyAsr && (
         <div className="rounded-lg border border-notion-border bg-white p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="space-y-1">
@@ -1034,6 +1047,7 @@ export function EnginesPage({
             </div>
           )}
         </div>
+        )}
       </section>
       )}
 

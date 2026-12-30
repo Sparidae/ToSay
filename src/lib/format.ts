@@ -145,6 +145,8 @@ export function getAsrProviderLabel(provider: AsrProviderKind): string {
       return "DeepSeek ASR";
     case "openai_compat":
       return "OpenAI 兼容";
+    case "tinyasr":
+      return "TinyASR · 本地中文";
   }
 }
 
@@ -158,6 +160,8 @@ export function getAsrProviderShort(provider: AsrProviderKind): string {
       return "DeepSeek";
     case "openai_compat":
       return "OpenAI 兼容";
+    case "tinyasr":
+      return "TinyASR";
   }
 }
 

@@ -1,6 +1,7 @@
 pub mod aliyun;
 pub mod deepseek;
 pub mod openai_compat;
+pub mod local;
 
 use crate::audio::CapturedAudio;
 use crate::models::{
@@ -571,6 +572,7 @@ pub async fn transcribe_batch_audio(
     cancel: CancellationToken,
 ) -> Result<AsrResult, AsrError> {
     match provider {
+        AsrProviderKind::TinyAsr => local::transcribe(audio, config, vocabulary, cancel).await,
         AsrProviderKind::AliyunRealtime | AsrProviderKind::AliyunBatch => {
             aliyun::transcribe_batch(audio, config, vocabulary, cancel).await
         }
@@ -584,6 +586,7 @@ pub async fn transcribe_batch_audio(
 /// Verifies connectivity and API credentials for the requested ASR provider (called by `ui_app.rs`).
 pub async fn test_connection(provider: AsrProviderKind, config: &AppConfig) -> ConnectionTestResult {
     match provider {
+        AsrProviderKind::TinyAsr => local::check_model().await,
         AsrProviderKind::AliyunRealtime => aliyun::test_realtime_connection(config).await,
         AsrProviderKind::AliyunBatch => aliyun::test_batch_connection(config).await,
         AsrProviderKind::DeepseekAsr => deepseek::test_connection(config).await,
@@ -681,7 +684,7 @@ pub(crate) fn sent_vocabulary_terms_for_provider(
         AsrProviderKind::OpenaiCompat => {
             select_asr_vocabulary_terms(vocabulary, OPENAI_HINT_MAX_TERMS, OPENAI_HINT_MAX_CHARS)
         }
-        AsrProviderKind::DeepseekAsr => Vec::new(),
+        AsrProviderKind::DeepseekAsr | AsrProviderKind::TinyAsr => Vec::new(),
     }
 }
 
@@ -996,8 +999,8 @@ async fn heal_prompt_echo_if_needed<F>(
 where
     F: FnMut(AsrProviderKind) + Send,
 {
-    // The inference protocol never sends vocabulary hints.
-    if vocabulary.is_empty()
+    // Local phrase biasing does not prepend a text prompt.
+    if vocabulary.is_empty() || res.provider == AsrProviderKind::TinyAsr
         || (res.provider == AsrProviderKind::AliyunRealtime
             && aliyun::detect_ws_protocol(&res.model, &config.asr.aliyun.ws_url)
                 == aliyun::AliyunWsProtocol::FunAsrInference)
@@ -1187,6 +1190,26 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Public sherpa-onnx-paraformer-zh-2024-03-09/test_wavs clips, no cloud key.
+    #[tokio::test]
+    #[ignore = "requires target/tinyasr-eval audio and the bundled Chinese model"]
+    async fn tinyasr_local_dictation() {
+        let mut cfg = AppConfig::default();
+        cfg.asr.active_provider = serde_json::from_str(r#""tinyasr""#).unwrap();
+        cfg.asr.aliyun.api_key = "unused".into();
+        assert!(cfg.resolve_fallback_providers(cfg.asr.active_provider).is_empty());
+        for file in ["0.wav", "1.wav", "2-zh-en.wav"] {
+            let bytes = std::fs::read(format!("target/tinyasr-eval/{file}")).unwrap();
+            let audio = crate::audio::decode_wav_to_captured_audio(&bytes).unwrap();
+            let (_, rx) = mpsc::unbounded_channel();
+            let session = start_session(&cfg, &[], rx, CancellationToken::new());
+            let result = session.finish(&audio).await.unwrap();
+            assert_eq!(result.provider, cfg.asr.active_provider);
+            assert!(!result.raw_text.is_empty());
+            println!("{file} {}ms -> {}ms {}", audio.duration_ms, result.latency_ms, result.raw_text);
+        }
+    }
 
     #[tokio::test]
     async fn funasr_preserves_spoken_vocabulary_list() {

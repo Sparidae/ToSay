@@ -82,7 +82,7 @@ const SOUND_ROWS: Array<{
     cue: "stop",
     field: "stop_wav",
     label: "停止提交",
-    desc: "结束录音并提交云端识别",
+    desc: "结束录音并开始识别",
   },
   {
     cue: "success",
@@ -717,7 +717,7 @@ export function SettingsPage({
 
             <SettingRow
               title="原文直出热键（可选）"
-              description="跳过 LLM 润色直接输出云端 ASR 原文，适合短词秒出"
+              description="跳过 LLM 润色直接输出 ASR 原文，适合短词秒出"
             >
               <HotkeyRecorder
                 value={draft.hotkey.raw_asr}

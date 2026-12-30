@@ -85,6 +85,7 @@ impl TraySnapshot {
             AsrProviderKind::AliyunBatch => "阿里云批式",
             AsrProviderKind::DeepseekAsr => "DeepSeek ASR",
             AsrProviderKind::OpenaiCompat => "OpenAI 兼容",
+            AsrProviderKind::TinyAsr => "TinyASR 本地中文",
         };
         let polish = if self.polish_enabled { "润色开" } else { "润色关" };
         format!(
@@ -213,6 +214,8 @@ mod platform {
     const CMD_RETRY_FAILED_OPENAI: u32 = 1016;
     const CMD_TOGGLE_DRAFT: u32 = 1017;
     const CMD_COPY_INBOX: u32 = 1018;
+    const CMD_ASR_TINY: u32 = 1019;
+    const CMD_RETRY_FAILED_TINY: u32 = 1024;
     const CMD_TOGGLE_SOUNDS: u32 = 1020;
     const CMD_TOGGLE_AUTOSTART: u32 = 1021;
     const CMD_OPEN_DATA_DIR: u32 = 1022;
@@ -580,6 +583,11 @@ mod platform {
                 "OpenAI 兼容",
                 snap.active_asr_provider == AsrProviderKind::OpenaiCompat,
             ),
+            (
+                CMD_ASR_TINY,
+                "TinyASR 本地中文（测试）",
+                snap.active_asr_provider == AsrProviderKind::TinyAsr,
+            ),
         ];
         for (id, label, checked) in asr_items {
             let w = to_wide_null(label);
@@ -637,6 +645,7 @@ mod platform {
                     (CMD_RETRY_FAILED_ALIYUN_BATCH, "阿里云百炼批式"),
                     (CMD_RETRY_FAILED_DEEPSEEK, "DeepSeek ASR"),
                     (CMD_RETRY_FAILED_OPENAI, "OpenAI 兼容"),
+                    (CMD_RETRY_FAILED_TINY, "TinyASR 本地中文（测试）"),
                 ] {
                     let w = to_wide_null(label);
                     let _ = AppendMenuW(retry_sub, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
@@ -790,6 +799,7 @@ mod platform {
             CMD_RETRY_FAILED_OPENAI => {
                 Some(TrayCommand::RetryLatestFailedWith(AsrProviderKind::OpenaiCompat))
             }
+            CMD_RETRY_FAILED_TINY => Some(TrayCommand::RetryLatestFailedWith(AsrProviderKind::TinyAsr)),
             CMD_DISCARD_LATEST_FAILED => Some(TrayCommand::DiscardLatestFailed),
             CMD_TOGGLE_DRAFT => Some(TrayCommand::ToggleDraft),
             CMD_COPY_INBOX => Some(TrayCommand::CopyInbox),
@@ -803,6 +813,7 @@ mod platform {
             CMD_ASR_ALIYUN_BATCH => Some(TrayCommand::SetAsrProvider(AsrProviderKind::AliyunBatch)),
             CMD_ASR_DEEPSEEK => Some(TrayCommand::SetAsrProvider(AsrProviderKind::DeepseekAsr)),
             CMD_ASR_OPENAI => Some(TrayCommand::SetAsrProvider(AsrProviderKind::OpenaiCompat)),
+            CMD_ASR_TINY => Some(TrayCommand::SetAsrProvider(AsrProviderKind::TinyAsr)),
             CMD_TOGGLE_SOFT_VOICE_BOOST => Some(TrayCommand::ToggleSoftVoiceBoost),
             CMD_TOGGLE_SOUNDS => Some(TrayCommand::ToggleSounds),
             CMD_TOGGLE_AUTOSTART => Some(TrayCommand::ToggleLaunchAtStartup),

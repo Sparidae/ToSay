@@ -1,6 +1,6 @@
 // Shared TypeScript contract strictly mirroring `src-tauri/src/models.rs` and `src-tauri/src/ui_app.rs`.
 
-export const APP_VERSION = "0.2.5";
+export const APP_VERSION = "0.2.6";
 
 export type TriggerMode = "single_or_long" | "hold" | "toggle";
 
@@ -8,7 +8,8 @@ export type AsrProviderKind =
   | "aliyun_realtime"
   | "aliyun_batch"
   | "deepseek_asr"
-  | "openai_compat";
+  | "openai_compat"
+  | "tinyasr";
 
 export type OverlayPosition = "bottom_center" | "near_cursor";
 

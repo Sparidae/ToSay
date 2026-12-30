@@ -1,6 +1,6 @@
 [package]
 name = "tosay"
-version = "0.2.5"
+version = "0.2.6"
 description = "Lightweight, transparent Windows voice input with emotion-preserving deslop"
 authors = ["Sparidae"]
 license-file = "../LICENSE"
@@ -23,6 +23,7 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
+tinyasr = { git = "https://github.com/dkaraush/tinyasr.git", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
 tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -76,3 +77,6 @@ lto = true
 codegen-units = 1
 strip = true
 opt-level = "s"
+
+[profile.release.package.tinyasr]
+opt-level = 3

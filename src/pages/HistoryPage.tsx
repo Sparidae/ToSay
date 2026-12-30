@@ -432,6 +432,7 @@ export function HistoryPage({
                         <option value="aliyun_batch">阿里云百炼 · 批式</option>
                         <option value="deepseek_asr">DeepSeek ASR</option>
                         <option value="openai_compat">OpenAI 兼容</option>
+                        <option value="tinyasr">TinyASR 本地中文</option>
                       </select>
 
                       <button
@@ -598,6 +599,7 @@ export function HistoryPage({
           <option value="aliyun_batch">阿里云百炼 · 批式</option>
           <option value="deepseek_asr">DeepSeek ASR</option>
           <option value="openai_compat">OpenAI 兼容</option>
+          <option value="tinyasr">TinyASR 本地中文</option>
         </select>
 
         {hasFilters && (

@@ -25,8 +25,8 @@
 
 | 指标 | ToSay 表现 |
 | :--- | :--- |
-| **可执行形态** | 严格单 `.exe` 双模式架构（~13 MB，LTO + Strip） |
-| **常驻后台内存** | **~9–15 MB** 私有内存，**0 个常驻 `msedgewebview2.exe`** |
+| **可执行形态** | 单 `.exe` 双模式架构，附带 TinyASR 中文模型和语音检测文件 |
+| **常驻后台内存** | 未加载本地模型时约 9–15 MB 私有内存，关闭界面后无常驻 WebView2 进程 |
 | **关闭界面回收** | 关闭管理界面后 WebView2 进程 **100% 退出释放** |
 | **后台隐形调用** | **0 次**（仅在主动录音、测试连接或手动点击「检查更新」时发起请求） |
 | **数据与提示词** | 全部纯文本 JSON / TOML / TXT 本地保存，`prompt.txt` 100% 明文可见且程序绝不篡改 |
@@ -67,9 +67,10 @@
 2. 双击运行安装程序（免 UAC 管理员提权，默认安装到 `%LOCALAPPDATA%\ToSay\`，卸载时不会删除 `%APPDATA%\ToSay\` 里的个人配置和历史）。
 3. **便携模式**：在 `ToSay.exe` 同目录放置空文件 `portable` 或 `config.toml`，程序会自动将全部数据保存在程序同目录。
 
-### 2. 配置 API Key
+### 2. 选择识别引擎
 首次打开主界面会自动引导至 **「模型配置」**：
-- 选择语音识别服务（推荐阿里云百炼实时流式或 DeepSeek ASR，也支持任意 OpenAI 兼容 `/audio/transcriptions` 端点），填入 API Key（或配置环境变量 `DASHSCOPE_API_KEY` / `DEEPSEEK_API_KEY`）并点击 **「保存配置」**。
+- 在「模型配置 → 语音识别」选择 **TinyASR · 本地中文（测试）**，点击「保存配置」即可使用，无需密钥。录音只在本机识别，首次使用加载模型，之后由后台进程缓存。想让文本也留在本地，请关闭云端润色和自动学习。
+- 也可以选择阿里云百炼、DeepSeek ASR 或 OpenAI 兼容端点，配置密钥后保存。
 - 如需开启 AI 去 Slop 润色，可在「文本润色」标签页配置 DeepSeek 或兼容 OpenAI 格式的大模型 API。
 
 ### 3. 默认快捷键
@@ -95,6 +96,7 @@
 
 | 类型 | 后端 | 说明 |
 | :--- | :--- | :--- |
+| **本地 ASR** | [Telegram TinyASR](https://github.com/dkaraush/tinyasr)（测试） | 简体中文，松手后 CPU 整段转写，支持热词，不自动回退云端 |
 | **云端 ASR** | 阿里云百炼实时流式 | `qwen-audio-3.1-asr-flash-message`（短句）、`qwen-audio-3.1-asr-flash-streaming`（连续转写）、`qwen3-asr-flash-realtime`、`fun-asr-realtime`，可自动回退批式 HTTP |
 | **云端 ASR** | 阿里云百炼批式 HTTP | `qwen-audio-3.1-asr-flash`、`qwen3-asr-flash` |
 | **云端 ASR** | DeepSeek ASR | 原生对接 `/v1/tools/asr`，内置 120s / 8 MiB 前置校验与跨商回退 |
@@ -162,6 +164,10 @@ cd ..
 # 4. 构建 Windows NSIS 安装包（输出至 src-tauri/target/release/bundle/nsis/）
 npm run tauri build -- --bundles nsis
 ```
+
+首次运行 Tauri 构建或开发命令时，会从 [Telegram 官方仓库](https://huggingface.co/TelegramMessenger/TinyASR)下载中文模型与 Silero VAD，校验 SHA-256 后放到 `src-tauri/tinyasr/`。安装版自带这些文件，使用时无需下载。
+
+如需复现本地中文识别测试，将 [Sherpa-ONNX 公开样例](https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-2024-03-09/tree/906992d326ebf0c5171cde675aa0902be9e5bc6c/test_wavs) 中的 `0.wav`、`1.wav` 和 `2-zh-en.wav` 放到 `src-tauri/target/tinyasr-eval/`。模型准备好后，在 `src-tauri` 下运行 `cargo test --release --lib tinyasr_local_dictation -- --ignored --nocapture`。
 
 ### 隔离 QA 模式
 开发调试时可避免影响日常正在运行的 ToSay 后台实例：

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Single source of truth for ToSay runtime version (must match Cargo.toml, package.json, tauri.conf.json).
-pub const APP_VERSION: &str = "0.2.5";
+pub const APP_VERSION: &str = "0.2.6";
 
 /// Embedded Win32 `.rc` icon resource IDs (compiled in `build.rs`).
 pub const ICON_RES_APP: u16 = 32512;
@@ -118,6 +118,8 @@ pub enum AsrProviderKind {
     AliyunBatch,
     DeepseekAsr,
     OpenaiCompat,
+    #[serde(rename = "tinyasr")]
+    TinyAsr,
 }
 
 impl AsrProviderKind {
@@ -127,6 +129,7 @@ impl AsrProviderKind {
             Self::AliyunBatch => "aliyun_batch",
             Self::DeepseekAsr => "deepseek_asr",
             Self::OpenaiCompat => "openai_compat",
+            Self::TinyAsr => "tinyasr",
         }
     }
 
@@ -136,6 +139,7 @@ impl AsrProviderKind {
             Self::AliyunBatch => "阿里云百炼（批式）",
             Self::DeepseekAsr => "DeepSeek ASR",
             Self::OpenaiCompat => "OpenAI 兼容",
+            Self::TinyAsr => "TinyASR 本地中文",
         }
     }
 
@@ -145,6 +149,7 @@ impl AsrProviderKind {
             Self::AliyunBatch => "百炼批式",
             Self::DeepseekAsr => "DeepSeek",
             Self::OpenaiCompat => "OpenAI 兼容",
+            Self::TinyAsr => "TinyASR",
         }
     }
 
@@ -908,6 +913,7 @@ impl AppConfig {
             AsrProviderKind::AliyunBatch => &self.asr.aliyun.batch_model,
             AsrProviderKind::DeepseekAsr => &self.asr.deepseek.model,
             AsrProviderKind::OpenaiCompat => &self.asr.openai_compat.model,
+            AsrProviderKind::TinyAsr => crate::asr::local::MODEL,
         }
     }
 
@@ -975,6 +981,7 @@ impl AppConfig {
     /// are considered ready, preventing accidental billing on unrelated system env vars.
     pub fn is_asr_provider_ready(&self, provider: AsrProviderKind, allow_env: bool) -> bool {
         match provider {
+            AsrProviderKind::TinyAsr => true,
             AsrProviderKind::AliyunRealtime | AsrProviderKind::AliyunBatch => {
                 if !self.asr.aliyun.api_key.trim().is_empty() {
                     return true;
@@ -1023,6 +1030,9 @@ impl AppConfig {
     ///      for `OpenaiCompat` so unrelated shell `OPENAI_API_KEY` env vars are never billed).
     pub fn resolve_fallback_providers(&self, primary: AsrProviderKind) -> Vec<AsrProviderKind> {
         let mut chain: Vec<AsrProviderKind> = Vec::new();
+        if primary == AsrProviderKind::TinyAsr {
+            return chain; // Never upload a local recording on recognition failure.
+        }
         let primary_batch = primary.as_batch_provider();
 
         if primary == AsrProviderKind::AliyunRealtime
@@ -1999,7 +2009,7 @@ mod tests {
     #[test]
     fn version_constant_matches_cargo_pkg() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "0.2.5");
+        assert_eq!(APP_VERSION, "0.2.6");
     }
 
     #[test]
