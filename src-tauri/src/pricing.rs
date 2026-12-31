@@ -1,11 +1,11 @@
-use crate::models::{AsrUsage, LlmUsage};
+use crate::models::{AsrUsage, LlmUsage, QWEN4_ASR, QWEN4_ASR_STREAMING};
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 
 /// Monotonically increasing version of the built-in official pricing ledger.
 /// Incrementing this triggers automatic historical cost recalculation from
 /// `history.jsonl` + `learning_usage.jsonl` on startup.
-pub const PRICING_LEDGER_VERSION: u32 = 2;
+pub const PRICING_LEDGER_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
@@ -72,6 +72,24 @@ pub fn default_asr_rules() -> Vec<AsrPriceRule> {
         source_note: "help.aliyun.com 华北2(北京)".to_string(),
     };
     vec![
+        AsrPriceRule {
+            model: QWEN4_ASR_STREAMING.to_string(),
+            provider_label: "阿里云百炼".to_string(),
+            effective_from: "2026-12-30T00:00:00+08:00".to_string(),
+            effective_until: None,
+            rate: AsrRate::Duration { cny_per_hour: 0.9, cny_per_second: 0.00025 },
+            promo_note: Some("计至最后一个有效句尾，不含末尾静音".to_string()),
+            source_note: "help.aliyun.com 华北2(北京)".to_string(),
+        },
+        AsrPriceRule {
+            model: QWEN4_ASR.to_string(),
+            provider_label: "阿里云百炼".to_string(),
+            effective_from: "2026-12-30T00:00:00+08:00".to_string(),
+            effective_until: None,
+            rate: AsrRate::Duration { cny_per_hour: 0.72, cny_per_second: 0.0002 },
+            promo_note: Some("整段音频，含静音".to_string()),
+            source_note: "help.aliyun.com 华北2(北京)".to_string(),
+        },
         qwen_audio("qwen-audio-3.1-asr-flash-message", 6.0, 4.5),
         qwen_audio("qwen-audio-3.1-asr-flash-streaming", 6.0, 4.5),
         qwen_audio("qwen-audio-3.1-asr-flash", 0.8, 2.7),
@@ -282,7 +300,7 @@ fn select_llm_rule<'a>(rules: &'a [LlmPriceRule], model: &str, at: DateTime<Utc>
         .min_by_key(|r| parse_ts_utc(&r.effective_from))
 }
 
-/// None means a token-priced call did not report its usage.
+/// None means the service did not report the usage required by this model.
 pub fn resolve_asr_cost_cny(
     model: &str, duration_ms: u64, ts: &str, usage: Option<&AsrUsage>,
 ) -> Option<f64> {
@@ -300,11 +318,17 @@ pub fn resolve_asr_cost_cny_with_rules(
         return Some(0.0);
     };
     match rule.rate {
+        AsrRate::Duration { cny_per_second, .. }
+            if matches!(rule.model.as_str(), QWEN4_ASR_STREAMING | QWEN4_ASR) =>
+        {
+            let AsrUsage::Seconds { billed_seconds } = usage? else { return None };
+            Some(*billed_seconds as f64 * cny_per_second)
+        }
         AsrRate::Duration { cny_per_hour, .. } => Some(cny_per_hour * duration_ms as f64 / 3_600_000.0),
         AsrRate::Tokens { input_per_1m_cny, output_per_1m_cny } => {
-            let usage = usage?;
-            Some((usage.input_tokens as f64 * input_per_1m_cny
-                + usage.output_tokens as f64 * output_per_1m_cny) / 1_000_000.0)
+            let AsrUsage::Tokens { input_tokens, output_tokens } = usage? else { return None };
+            Some((*input_tokens as f64 * input_per_1m_cny
+                + *output_tokens as f64 * output_per_1m_cny) / 1_000_000.0)
         }
     }
 }

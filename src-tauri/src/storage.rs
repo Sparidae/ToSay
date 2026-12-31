@@ -1857,6 +1857,7 @@ impl Storage {
             if stat.kind == "asr" {
                 stat.input_tokens = 0;
                 stat.output_tokens = 0;
+                stat.asr_billed_seconds = None;
                 stat.missing_asr_usage = 0;
             }
         }

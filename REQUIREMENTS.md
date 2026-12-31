@@ -1,8 +1,9 @@
 # ToSay 产品与技术需求文档（PRD & Spec）
 
 > **文档状态**：正式版 v1.4（开源发布版）  
-> **当前版本**：`0.2.6`<br>
-> 新增 TinyASR 本地中文识别（测试），随安装包提供模型。<br>
+> **当前版本**：`0.2.7`<br>
+> 新增千问 4 流式与批式识别，按服务端返回的计费秒数核算。<br>
+> `0.2.6` 新增 TinyASR 本地中文识别（测试），随安装包提供模型。<br>
 > `0.2.5` 支持千问 3.1 Message、Streaming 和批式 Flash，分别统计输入和输出 Token。<br>
 > `0.2.4` 多段合稿、未上屏收件箱、按应用偏好和首字等待上限。<br>
 > `0.2.3` 录音、识别和润色可分段并行。独立胶囊显示操作提示，结果按口述顺序上屏。<br>
@@ -115,8 +116,8 @@
 - **第一层（同引擎瞬时自愈）**：批式 ASR 遇半开 keep-alive 脏连接、瞬时断连或 HTTP 5xx 时自动建新连接快速重试 1 次（DNS 断网/鉴权/超限直接跳过，快速进入下一层）；
 - **第二层（跨服务商无感回退）**：主引擎失败、限流或超限（如 DeepSeek 超 120s/8 MiB）时，自动复用内存完整 16kHz PCM 按配置的备用顺序（默认自动发现已配密钥的备用引擎，且可无缝复用 DeepSeek 润色密钥）无感切到备用批式引擎完成识别与上屏；
 - **第三层（全挂/断网临时暂存与补救）**：仅当全部重试与备用引擎均失败时，将原始 WAV 临时暂存至 `failed_audio/`（硬限最多 5 条 / 20 MiB / 48h 自动清理，**补救成功后立即删除**），通过无焦点浮条 `[重试]`、托盘动态菜单及主界面「待补救录音」面板（支持试听、换引擎重试、删除）随时补救，且校验原前台窗口防误粘贴。
-1. **阿里云百炼实时流式（默认主力）**：支持 `qwen-audio-3.1-asr-flash-message`、`qwen-audio-3.1-asr-flash-streaming`、`qwen3-asr-flash-realtime` 与 `fun-asr-realtime`，WebSocket 边录边推 16kHz PCM，松手发结束帧快速返回最终文本；支持可配置的批式 HTTP 自动回退。
-2. **阿里云百炼批式 HTTP**：支持 `qwen-audio-3.1-asr-flash`、`qwen3-asr-flash` 等模型。
+1. **阿里云百炼实时流式（默认主力）**：支持 `qwen-audio-4-asr-streaming`、`qwen-audio-3.1-asr-flash-message`、`qwen-audio-3.1-asr-flash-streaming`、`qwen3-asr-flash-realtime` 与 `fun-asr-realtime`，WebSocket 边录边推 16kHz PCM，松手发结束帧快速返回最终文本；支持可配置的批式 HTTP 自动回退。
+2. **阿里云百炼批式 HTTP**：支持 `qwen-audio-4-asr`、`qwen-audio-3.1-asr-flash`、`qwen3-asr-flash` 等模型。
 3. **DeepSeek ASR**：原生对接 `POST https://api.deepseek.com/v1/tools/asr`（16kHz 16-bit PCM WAV），发送前校验 **≤ 120s** 与 **≤ 8 MiB** 硬限制，超限给出清晰中文提示。
 4. **OpenAI 兼容通用 ASR**：支持标准 `POST {base_url}/audio/transcriptions` multipart 上传，并传入个人词表作为 `prompt` 提示。
 5. **TinyASR 本地中文（测试）**：录音结束后用内置简体中文模型在 CPU 上整段转写，支持个人热词、托盘切换与失败录音重试。不收取 ASR 费用，不自动回退到云端。润色和自动学习沿用原设置，开启云端服务时会发送文本。
@@ -172,3 +173,4 @@
 5. **时间版本化内置官方价目账本与自动历史回算**：
    - 内置带生效时间区间（`effective_from`）及北京时间峰谷折扣（DeepSeek 工作日 09:00–12:00 / 14:00–18:00 正常价，其余时段与周末 5 折）的官方价目账本（`pricing.rs`），不再要求用户手工填写单价；价目版本递增时自动回算 `history.jsonl` + `learning_usage.jsonl` 历史估算花费，并支持界面一键重新核算。
    - 千问 3.1 ASR 按北京区每百万 Token 计费。Message 和 Streaming 输入 ¥6、输出 ¥4.5，批式 Flash 输入 ¥0.8、输出 ¥2.7。只取任务最终累计值，缺少用量时标记未计入。旧 ASR 继续按时长核算。
+   - 千问 4 ASR 按北京区单价和服务端 `usage.duration` 估算。流式按任务最终累计时长计费（¥0.00025/秒，去除尾部静音），批式按整段时长计费（¥0.0002/秒，含静音）。不重复累加流式中间事件，不使用上下文 Token 或本地录音时长替代。历史和概览分别保留录音时长与计费秒数。

@@ -988,6 +988,9 @@ function ModelPerfRow({
       </td>
       <td className="py-3 px-3 text-[12px] font-mono tabular-nums text-notion-muted">
         {isAsr && <div>音频 {formatDurationCompact(stat.audio_duration_ms)}</div>}
+        {isAsr && stat.asr_billed_seconds != null && (
+          <div>计费 {formatInt(stat.asr_billed_seconds)} 秒</div>
+        )}
         {(!isAsr || stat.input_tokens > 0 || stat.output_tokens > 0) && (
           <div className="flex flex-wrap gap-x-2.5 gap-y-0.5">
             <span>入 {formatTokensCompact(stat.input_tokens)}</span>

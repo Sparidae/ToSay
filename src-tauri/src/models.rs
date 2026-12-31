@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Single source of truth for ToSay runtime version (must match Cargo.toml, package.json, tauri.conf.json).
-pub const APP_VERSION: &str = "0.2.6";
+pub const APP_VERSION: &str = "0.2.7";
+
+pub const QWEN4_ASR_STREAMING: &str = "qwen-audio-4-asr-streaming";
+pub const QWEN4_ASR: &str = "qwen-audio-4-asr";
 
 /// Embedded Win32 `.rc` icon resource IDs (compiled in `build.rs`).
 pub const ICON_RES_APP: u16 = 32512;
@@ -1171,9 +1174,10 @@ fn is_local_asr_url(url: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AsrUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+#[serde(untagged)]
+pub enum AsrUsage {
+    Tokens { input_tokens: u64, output_tokens: u64 },
+    Seconds { billed_seconds: u64 },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1336,15 +1340,22 @@ pub struct ModelStat {
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
+    pub asr_billed_seconds: Option<u64>,
     pub missing_asr_usage: u64,
     pub estimated_cost_cny: f64,
 }
 
 impl ModelStat {
     pub fn record_asr_cost(&mut self, entry: &HistoryEntry) -> f64 {
-        if let Some(usage) = entry.asr_usage {
-            self.input_tokens += usage.input_tokens;
-            self.output_tokens += usage.output_tokens;
+        match entry.asr_usage {
+            Some(AsrUsage::Tokens { input_tokens, output_tokens }) => {
+                self.input_tokens += input_tokens;
+                self.output_tokens += output_tokens;
+            }
+            Some(AsrUsage::Seconds { billed_seconds }) => {
+                *self.asr_billed_seconds.get_or_insert(0) += billed_seconds;
+            }
+            None => {}
         }
         let Some(cost) = crate::pricing::resolve_asr_cost_cny(
             &entry.asr_model, entry.audio_duration_ms, &entry.timestamp, entry.asr_usage.as_ref(),
@@ -2009,7 +2020,7 @@ mod tests {
     #[test]
     fn version_constant_matches_cargo_pkg() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "0.2.6");
+        assert_eq!(APP_VERSION, "0.2.7");
     }
 
     #[test]

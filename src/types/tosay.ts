@@ -1,6 +1,6 @@
 // Shared TypeScript contract strictly mirroring `src-tauri/src/models.rs` and `src-tauri/src/ui_app.rs`.
 
-export const APP_VERSION = "0.2.6";
+export const APP_VERSION = "0.2.7";
 
 export type TriggerMode = "single_or_long" | "hold" | "toggle";
 
@@ -254,7 +254,7 @@ export interface HistoryEntry {
   audio_duration_ms: number;
   asr_provider: AsrProviderKind;
   asr_model: string;
-  asr_usage?: { input_tokens: number; output_tokens: number } | null;
+  asr_usage?: { input_tokens: number; output_tokens: number } | { billed_seconds: number } | null;
   asr_latency_ms: number;
   raw_text: string;
   polished: boolean;
@@ -329,6 +329,7 @@ export interface ModelStat {
   cached_tokens: number;
   output_tokens: number;
   reasoning_tokens: number;
+  asr_billed_seconds?: number | null;
   missing_asr_usage?: number;
   estimated_cost_cny: number;
 }

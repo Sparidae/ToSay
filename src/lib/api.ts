@@ -405,7 +405,7 @@ function createInitialMockState() {
       wh_keyboard_ll: { hits: 3, last_used_at: makeRecentIso(1420) },
       ws_ex_noactivate: { hits: 2, last_used_at: makeRecentIso(410) },
     },
-    pricing_ledger_version: 2,
+    pricing_ledger_version: 3,
   };
 
   const history: HistoryEntry[] = [
@@ -679,13 +679,33 @@ function createMockPricingLedger(): PricingLedgerSnapshot {
   )}-${pad(bj.getUTCDate())} ${pad(hour)}:${pad(bj.getUTCMinutes())}`;
 
   return {
-    ledger_version: 2,
+    ledger_version: 3,
     current_beijing_time: currentBeijingTime,
     current_beijing_off_peak: isOffPeak,
     current_period_label: isOffPeak
       ? "DeepSeek 非高峰时段（5 折）"
       : "DeepSeek 标准时段（原价）",
     asr_rules: [
+      {
+        model: "qwen-audio-4-asr-streaming",
+        provider_label: "阿里云百炼",
+        effective_from: "2026-12-30T00:00:00+08:00",
+        effective_until: null,
+        cny_per_hour: 0.9,
+        cny_per_second: 0.00025,
+        promo_note: "计至最后一个有效句尾，不含末尾静音",
+        source_note: "help.aliyun.com 华北2(北京)",
+      },
+      {
+        model: "qwen-audio-4-asr",
+        provider_label: "阿里云百炼",
+        effective_from: "2026-12-30T00:00:00+08:00",
+        effective_until: null,
+        cny_per_hour: 0.72,
+        cny_per_second: 0.0002,
+        promo_note: "整段音频，含静音",
+        source_note: "help.aliyun.com 华北2(北京)",
+      },
       ...["qwen-audio-3.1-asr-flash-message", "qwen-audio-3.1-asr-flash-streaming", "qwen-audio-3.1-asr-flash"].map((model) => ({
         model,
         provider_label: "阿里云百炼",
@@ -1648,12 +1668,12 @@ export const api = {
       new URLSearchParams(window.location.search).get("mockUpdate") === "1"
     ) {
       return {
-        version: "0.2.7",
+        version: "0.2.8",
         current_version: APP_VERSION,
         notes: "将通过新版官方安装程序静默完成升级并自动重启。",
         staged_at: new Date().toISOString(),
         staged_exe_path:
-          "C:\\Users\\demo\\AppData\\Local\\ToSay\\pending-update\\ToSay_0.2.7_x64-setup.exe",
+          "C:\\Users\\demo\\AppData\\Local\\ToSay\\pending-update\\ToSay_0.2.8_x64-setup.exe",
         is_installer: true,
       };
     }
@@ -1708,7 +1728,7 @@ export const api = {
       return invoke<UserStats>("recalculate_costs");
     }
     await new Promise((r) => setTimeout(r, 260));
-    mockState.stats.pricing_ledger_version = 2;
+    mockState.stats.pricing_ledger_version = 3;
     return structuredClone(mockState.stats);
   },
 

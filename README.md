@@ -56,6 +56,7 @@
 - **可靠注入**：发送 `Ctrl+V` 前再次校验前台窗口与 UIPI 提权状态，切窗或遇管理员窗口自动降级为“仅复制并提示”，避免贴错窗口。
 - **时间版本化官方价目账本**：内置按生效区间及 DeepSeek 北京时间峰谷折扣核算的本地费用统计，无需手动填单价。
 - **千问 3.1 ASR** 按[北京区单价](https://help.aliyun.com/zh/model-studio/model-pricing)分别计算输入与输出 Token。实时识别取任务结束时的累计值，批式取响应中的用量。估算只统计保存到历史的识别结果，未返回用量时标记缺失。
+- **千问 4 ASR** 使用服务端返回的计费秒数。北京区流式每秒 ¥0.00025，去除末尾静音。批式每秒 ¥0.0002，包含静音。录音时长和计费秒数分开显示。
 - **安全手动更新**：日常零后台联网；在「设置 → 关于」点击「检查更新」时查询 GitHub Releases，下载安装包强制核验 `SHA256SUMS.txt` 后写入本地待更新目录，点击「立即更新并重启」通过官方 NSIS 安装程序静默原子升级。
 
 ---
@@ -97,8 +98,8 @@
 | 类型 | 后端 | 说明 |
 | :--- | :--- | :--- |
 | **本地 ASR** | [Telegram TinyASR](https://github.com/dkaraush/tinyasr)（测试） | 简体中文，松手后 CPU 整段转写，支持热词，不自动回退云端 |
-| **云端 ASR** | 阿里云百炼实时流式 | `qwen-audio-3.1-asr-flash-message`（短句）、`qwen-audio-3.1-asr-flash-streaming`（连续转写）、`qwen3-asr-flash-realtime`、`fun-asr-realtime`，可自动回退批式 HTTP |
-| **云端 ASR** | 阿里云百炼批式 HTTP | `qwen-audio-3.1-asr-flash`、`qwen3-asr-flash` |
+| **云端 ASR** | 阿里云百炼实时流式 | `qwen-audio-4-asr-streaming`、`qwen-audio-3.1-asr-flash-message`（短句）、`qwen-audio-3.1-asr-flash-streaming`（连续转写）、`qwen3-asr-flash-realtime`、`fun-asr-realtime`，可自动回退批式 HTTP |
+| **云端 ASR** | 阿里云百炼批式 HTTP | `qwen-audio-4-asr`、`qwen-audio-3.1-asr-flash`、`qwen3-asr-flash` |
 | **云端 ASR** | DeepSeek ASR | 原生对接 `/v1/tools/asr`，内置 120s / 8 MiB 前置校验与跨商回退 |
 | **云端 ASR** | OpenAI 兼容通用 ASR | 支持标准 `POST {base_url}/audio/transcriptions`（如 Whisper / Groq / 本地自建服务） |
 | **文本润色 & 学习** | DeepSeek / OpenAI 兼容 LLM | SSE 流式输出，支持自定义 `base_url`、`model`、`temperature` 与 `reasoning_effort` |

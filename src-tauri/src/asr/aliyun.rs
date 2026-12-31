@@ -5,6 +5,7 @@ use crate::asr::{
 use crate::audio::CapturedAudio;
 use crate::models::{
     sanitize_error_message, AppConfig, AsrProviderKind, AsrResult, AsrUsage, ConnectionTestResult,
+    QWEN4_ASR, QWEN4_ASR_STREAMING,
 };
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -82,7 +83,7 @@ async fn connect_ws_ipv4_first(
 pub enum AliyunWsProtocol {
     /// OpenAI Realtime-style JSON event protocol (`qwen3-asr-flash-realtime`).
     QwenRealtime,
-    /// DashScope Inference duplex protocol (Qwen-Audio 3.1, Fun-ASR, Paraformer and Gummy).
+    /// DashScope Inference duplex protocol (Qwen-Audio 3.1/4, Fun-ASR, Paraformer and Gummy).
     FunAsrInference,
 }
 
@@ -91,6 +92,7 @@ pub fn detect_ws_protocol(model: &str, ws_url: &str) -> AliyunWsProtocol {
     let lower_model = model.trim().to_ascii_lowercase();
     let lower_url = ws_url.trim().to_ascii_lowercase();
     if lower_url.contains("/inference")
+        || lower_model == QWEN4_ASR_STREAMING
         || lower_model.starts_with("qwen-audio-3.1-asr-flash-")
         || lower_model.starts_with("fun-asr")
         || lower_model.starts_with("paraformer")
@@ -154,7 +156,9 @@ pub fn build_funasr_ws_url(ws_url: &str) -> Result<String, AsrError> {
 /// Builds the HTTP endpoint for Aliyun batch ASR (supports both OpenAI-compatible & native DashScope).
 pub fn build_aliyun_batch_url(http_url: &str, model: &str) -> (String, bool) {
     let trimmed = http_url.trim().trim_end_matches('/');
-    if model == "qwen-audio-3.1-asr-flash" && !trimmed.contains("multimodal-generation") {
+    if matches!(model, "qwen-audio-3.1-asr-flash" | QWEN4_ASR)
+        && !trimmed.contains("multimodal-generation")
+    {
         let base = if trimmed.is_empty() { "https://dashscope.aliyuncs.com" } else { trimmed };
         let root = base.trim_end_matches("/chat/completions")
             .trim_end_matches("/compatible-mode/v1").trim_end_matches("/api/v1");
@@ -613,7 +617,7 @@ async fn run_funasr_realtime_ws(
             next_msg = tokio::time::timeout(rem, ws_rx.next()) => {
                 match next_msg {
                     Ok(Some(Ok(Message::Text(txt)))) => {
-                        let ev = parse_funasr_event(txt.as_str())?;
+                        let ev = parse_funasr_event(model, txt.as_str())?;
                         if ev.event == "task-started" {
                             break;
                         }
@@ -665,7 +669,7 @@ async fn run_funasr_realtime_ws(
             maybe_msg = ws_rx.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(txt))) => {
-                        let ev = parse_funasr_event(txt.as_str())?;
+                        let ev = parse_funasr_event(model, txt.as_str())?;
                         apply_funasr_sentence(ev, &mut final_sentences, &mut interim_sentence);
                     }
                     Some(Ok(Message::Close(_))) | None => {
@@ -718,7 +722,7 @@ async fn run_funasr_realtime_ws(
             next_msg = tokio::time::timeout(rem, ws_rx.next()) => {
                 match next_msg {
                     Ok(Some(Ok(Message::Text(txt)))) => {
-                        let ev = parse_funasr_event(txt.as_str())?;
+                        let ev = parse_funasr_event(model, txt.as_str())?;
                         let finished = ev.event == "task-finished";
                         if finished {
                             // The final counters include all result-generated events.
@@ -785,7 +789,7 @@ fn qwen_audio_parameters(format: &str, language: &str, vocabulary: &[String]) ->
 pub fn build_funasr_run_task_payload(
     task_id: &str, model: &str, language: &str, vocabulary: &[String],
 ) -> Value {
-    let params = if model.starts_with("qwen-audio-3.1-asr-flash-") {
+    let params = if model == QWEN4_ASR_STREAMING || model.starts_with("qwen-audio-3.1-asr-flash-") {
         let mut params = qwen_audio_parameters("pcm", language, vocabulary);
         params["sample_rate"] = json!(16000);
         params
@@ -830,7 +834,15 @@ struct FunAsrParsedEvent {
     usage: Option<AsrUsage>,
 }
 
-fn parse_funasr_event(raw: &str) -> Result<FunAsrParsedEvent, AsrError> {
+fn parse_asr_usage(model: &str, usage: &Value) -> Option<AsrUsage> {
+    if matches!(model, QWEN4_ASR_STREAMING | QWEN4_ASR) {
+        // Qwen 4 also returns token counters, but bills only the reported seconds.
+        return Some(AsrUsage::Seconds { billed_seconds: usage.get("duration")?.as_u64()? });
+    }
+    AsrUsage::deserialize(usage).ok()
+}
+
+fn parse_funasr_event(model: &str, raw: &str) -> Result<FunAsrParsedEvent, AsrError> {
     let val: Value = serde_json::from_str(raw)
         .map_err(|e| AsrError::Protocol(format!("Fun-ASR 响应 JSON 解析失败: {e}")))?;
     let event = val
@@ -871,7 +883,7 @@ fn parse_funasr_event(raw: &str) -> Result<FunAsrParsedEvent, AsrError> {
         event,
         sentence_text,
         sentence_end,
-        usage: val.pointer("/payload/usage").and_then(|v| AsrUsage::deserialize(v).ok()),
+        usage: val.pointer("/payload/usage").and_then(|v| parse_asr_usage(model, v)),
     })
 }
 
@@ -973,7 +985,7 @@ pub async fn transcribe_batch(
         latency_ms: start.elapsed().as_millis() as u64,
         provider: AsrProviderKind::AliyunBatch,
         model: model.to_string(),
-        usage: parsed.get("usage").and_then(|v| AsrUsage::deserialize(v).ok()),
+        usage: parsed.get("usage").and_then(|v| parse_asr_usage(model, v)),
         fallback_from: None,
     })
 }
@@ -985,7 +997,7 @@ pub fn build_aliyun_batch_payload(
     vocabulary: &[String],
     is_native_dashscope: bool,
 ) -> Value {
-    if model == "qwen-audio-3.1-asr-flash" {
+    if matches!(model, "qwen-audio-3.1-asr-flash" | QWEN4_ASR) {
         let mut parameters = qwen_audio_parameters("wav", language, vocabulary);
         parameters["sample_rate"] = json!("16000");
         return json!({
@@ -1050,7 +1062,7 @@ pub fn build_aliyun_batch_payload(
 }
 
 pub fn extract_aliyun_batch_transcript(val: &Value) -> Result<String, AsrError> {
-    if let Some(text) = val.pointer("/output/text").and_then(Value::as_str) {
+    if let Some(text) = val.get("text").or_else(|| val.pointer("/output/text")).and_then(Value::as_str) {
         return Ok(text.trim().to_string());
     }
     // 1. OpenAI-compatible format: choices[0].message.content (string or parts array)
@@ -1262,10 +1274,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qwen4_transcribes_and_bills_service_seconds() {
+        use crate::pricing::resolve_asr_cost_cny;
+
+        let stream = "qwen-audio-4-asr-streaming";
+        let batch = "qwen-audio-4-asr";
+        let ts = "2026-12-31T12:00:00+08:00";
+        let response = json!({"text": "你好。", "usage": {"duration": 8, "input_tokens": 0, "output_tokens": 0}});
+        assert_eq!(extract_aliyun_batch_transcript(&response).unwrap(), "你好。");
+        assert!(build_aliyun_batch_url("https://dashscope.aliyuncs.com/compatible-mode/v1", batch).1);
+        let body = build_aliyun_batch_payload(batch, "data:audio/wav;base64,AA==", "zh", &[], true);
+        assert_eq!(body["parameters"]["format"], "wav");
+        assert_eq!(
+            detect_ws_protocol(stream, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"),
+            AliyunWsProtocol::FunAsrInference
+        );
+        let finished = parse_funasr_event(stream, r#"{"header":{"event":"task-finished"},
+            "payload":{"usage":{"duration":6,"input_tokens":0,"output_tokens":0}}}"#).unwrap();
+        let usage = parse_asr_usage(batch, &response["usage"]).unwrap();
+        assert_eq!(resolve_asr_cost_cny(batch, 8_100, ts, Some(&usage)), Some(0.0016));
+        assert_eq!(resolve_asr_cost_cny(stream, 8_100, ts, finished.usage.as_ref()), Some(0.0015));
+        assert_eq!(resolve_asr_cost_cny(stream, 8_100, ts, None), None);
+    }
+
+    #[test]
     fn qwen_audio_31_bills_reported_usage_once() {
         use crate::models::{HistoryEntry, PricingConfig, UserStats};
 
-        let finished = parse_funasr_event(r#"{"header":{"event":"task-finished"},
+        let finished = parse_funasr_event("qwen-audio-3.1-asr-flash-message", r#"{"header":{"event":"task-finished"},
             "payload":{"usage":{"input_tokens":80,"output_tokens":16,"total_tokens":96}}}"#).unwrap();
         let entry: HistoryEntry = serde_json::from_value(json!({
             "id": "1", "timestamp": "2026-12-30T12:00:00+08:00", "target_app": "ToSay",
@@ -1403,6 +1439,7 @@ mod tests {
         assert!(matches!(err, AsrError::AuthFailed(_)));
 
         let fun_ev = parse_funasr_event(
+            "fun-asr-realtime",
             r#"{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"你好世界","sentence_end":true}}}}"#,
         )
         .unwrap();
@@ -1411,6 +1448,7 @@ mod tests {
         assert_eq!(fun_ev.sentence_text.as_deref(), Some("你好世界"));
 
         let fun_err = parse_funasr_event(
+            "fun-asr-realtime",
             r#"{"header":{"event":"task-failed","error_code":"InvalidParameter","error_message":"bad rate"}}"#,
         )
         .unwrap_err();

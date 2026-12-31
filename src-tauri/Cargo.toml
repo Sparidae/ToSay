@@ -1,6 +1,6 @@
 [package]
 name = "tosay"
-version = "0.2.6"
+version = "0.2.7"
 description = "Lightweight, transparent Windows voice input with emotion-preserving deslop"
 authors = ["Sparidae"]
 license-file = "../LICENSE"

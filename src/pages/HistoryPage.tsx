@@ -762,7 +762,9 @@ function HistoryRow({
                   </span>
                   {entry.asr_usage && (
                     <span className="font-mono" title={entry.asr_model}>
-                      入 {entry.asr_usage.input_tokens} / 出 {entry.asr_usage.output_tokens} Token
+                      {"billed_seconds" in entry.asr_usage
+                        ? `计费 ${entry.asr_usage.billed_seconds} 秒`
+                        : `入 ${entry.asr_usage.input_tokens} / 出 ${entry.asr_usage.output_tokens} Token`}
                     </span>
                   )}
                 </>

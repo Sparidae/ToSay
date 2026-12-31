@@ -5,6 +5,12 @@ All notable changes to **ToSay** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.7] - 2027-01-01
+
+### 新增
+- 在「模型配置 → 语音识别」中，阿里云百炼实时流式可以选择 `qwen-audio-4-asr-streaming`，批式识别和实时失败回退可以使用 `qwen-audio-4-asr`。升级保留原有模型和地址。
+- 历史和概览单独显示千问 4 的计费秒数。北京区流式每秒 ¥0.00025，计至最后一个有效句尾。批式每秒 ¥0.0002，包含整段静音。千问 3.1 仍按 Token 估算。
+
 ## [0.2.6] - 2026-12-31
 
 ### 新增

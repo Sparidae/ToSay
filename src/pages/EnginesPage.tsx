@@ -59,13 +59,13 @@ const ASR_PROVIDERS: AsrProviderCardDef[] = [
     kind: "aliyun_realtime",
     title: "阿里云百炼 · 实时流式",
     subtitle: "WebSocket 边录边传，松手约 400ms 出字（推荐）",
-    modelHint: "Qwen-Audio 3.1 Message / Streaming · Qwen3 · Fun-ASR",
+    modelHint: "Qwen-Audio 4 / 3.1 · Qwen3 · Fun-ASR",
   },
   {
     kind: "aliyun_batch",
     title: "阿里云百炼 · 批式识别",
     subtitle: "录音结束后整段 HTTP 提交，网络波动更稳",
-    modelHint: "Qwen-Audio 3.1 Flash · Qwen3 Flash",
+    modelHint: "Qwen-Audio 4 · 3.1 Flash · Qwen3 Flash",
   },
   {
     kind: "deepseek_asr",
@@ -88,12 +88,13 @@ const ASR_PROVIDERS: AsrProviderCardDef[] = [
 ];
 
 const ALIYUN_REALTIME_MODELS = [
+  "qwen-audio-4-asr-streaming",
   "qwen-audio-3.1-asr-flash-message",
   "qwen-audio-3.1-asr-flash-streaming",
   "qwen3-asr-flash-realtime",
   "fun-asr-realtime",
 ];
-const ALIYUN_BATCH_MODELS = ["qwen-audio-3.1-asr-flash", "qwen3-asr-flash"];
+const ALIYUN_BATCH_MODELS = ["qwen-audio-4-asr", "qwen-audio-3.1-asr-flash", "qwen3-asr-flash"];
 
 function formatAsrRate(rule: AsrPriceRule) {
   return "input_per_1m_cny" in rule
@@ -1701,7 +1702,7 @@ export function EnginesPage({
               )}
             </div>
             <p className="text-[13px] text-notion-muted mt-0.5">
-              千问 3.1 按服务端返回的输入和输出 Token 估算，未返回用量的记录不计入总额。
+              千问 4 按服务端计费秒数估算，3.1 按输入和输出 Token 估算。未返回用量的记录不计入总额。
             </p>
           </div>
 
